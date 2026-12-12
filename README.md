@@ -1,5 +1,7 @@
 # Fox Bridge
 
+[![CI](https://github.com/vladber-work/fox-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/vladber-work/fox-bridge/actions/workflows/ci.yml)
+
 Fox Bridge lets Claude use your everyday Firefox. Claude can read pages, click, type, switch tabs and take screenshots, including in tabs you already have open.
 
 It has two parts: a Firefox extension and a small local server that speaks the [Model Context Protocol](https://modelcontextprotocol.io) (MCP).
@@ -46,7 +48,7 @@ Tool descriptions and answers are short on purpose, so they take little room in 
 
 ## Setup
 
-You need Firefox 142 or newer, Node.js 22.9 or newer, and Claude Code or the Claude desktop app. The project was tested on macOS only.
+You need Firefox 142 or newer, Node.js 22.9 or newer, and Claude Code or the Claude desktop app. With a real Firefox, the project was tested on macOS only. The server tests also pass on Linux.
 
 ### 1. Install the server
 
@@ -164,6 +166,8 @@ npm run build   # pack the extension into web-ext-artifacts/
 ```
 
 The tests check the key (including two copies that start at the same moment), the Origin check, the list of tools, the hub and relay, and what happens when the hub closes. They use a temporary folder and a free port, so they do not touch your real key.
+
+GitHub Actions runs the tests on Linux and macOS and checks the extension on every push to `main` and on pull requests.
 
 ## License
 
