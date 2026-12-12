@@ -1,0 +1,37 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <style>
+    body { font: 13px system-ui, sans-serif; width: 280px; margin: 12px; color: #222; }
+    h1 { font-size: 15px; margin: 0 0 4px; }
+    .note { color: #666; font-size: 11px; margin: 0 0 10px; }
+    #status { padding: 6px 8px; border-radius: 6px; margin-bottom: 10px; background: #eee; }
+    #status.connected { background: #e3f2e5; color: #1b5e20; }
+    #status.bad { background: #fde8e8; color: #b71c1c; }
+    label { display: block; margin: 8px 0 2px; }
+    input[type=text], input[type=password], input[type=number] { width: 100%; box-sizing: border-box; padding: 4px; }
+    .row { display: flex; align-items: center; gap: 6px; margin-top: 10px; }
+    button { margin-top: 10px; padding: 5px 12px; }
+  </style>
+</head>
+<body>
+  <h1>Fox Bridge</h1>
+  <p class="note">Unofficial. Connects Firefox to the Fox Bridge program on this computer.</p>
+  <div id="status">...</div>
+
+  <label for="token">Key (from ~/.fox-bridge/token)</label>
+  <input id="token" type="password" autocomplete="off">
+
+  <label for="port">Port</label>
+  <input id="port" type="number" min="1024" max="65535">
+
+  <div class="row">
+    <input id="enabled" type="checkbox">
+    <label for="enabled" style="margin:0">Allow connection</label>
+  </div>
+
+  <button id="save">Save</button>
+  <script src="popup.js"></script>
+</body>
+</html>

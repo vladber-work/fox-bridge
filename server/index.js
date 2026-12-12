@@ -1,0 +1,342 @@
+#!/usr/bin/env node
+// Fox Bridge server.
+// Claude Code starts this program and talks to it over stdin/stdout (MCP).
+// Every Claude chat starts its own copy. The first copy becomes the "hub":
+// it owns the port and the connection to the Firefox extension.
+// Other copies become "relays": they send their commands through the hub.
+// If the hub goes away, a relay takes its place.
+
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import WebSocket, { WebSocketServer } from "ws";
+import { z } from "zod";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const PORT = Number(process.env.FOX_BRIDGE_PORT || 17320);
+const CONFIG_DIR = process.env.FOX_BRIDGE_HOME || path.join(os.homedir(), ".fox-bridge");
+const TOKEN_FILE = path.join(CONFIG_DIR, "token");
+const EXTENSION_ID = "fox-bridge@vladber";
+// Firefox reads extension settings from this file ("managed storage").
+// This is how the extension gets the key without pasting it by hand.
+const MANAGED_FILE = path.join(
+  os.homedir(), "Library", "Application Support", "Mozilla", "ManagedStorage", `${EXTENSION_ID}.json`
+);
+const COMMAND_TIMEOUT_MS = 30000;
+
+// stdout belongs to MCP, so all logs go to stderr.
+const log = (...args) => console.error("[fox-bridge]", ...args);
+
+// The secret key. Created once, then reused. Only the owner can read the file.
+function loadToken() {
+  if (fs.existsSync(TOKEN_FILE)) return fs.readFileSync(TOKEN_FILE, "utf8").trim();
+  fs.mkdirSync(CONFIG_DIR, { recursive: true, mode: 0o700 });
+  const token = crypto.randomBytes(24).toString("hex");
+  fs.writeFileSync(TOKEN_FILE, token + "\n", { mode: 0o600 });
+  return token;
+}
+const TOKEN = loadToken();
+
+// Writes the key and port where Firefox can hand them to the extension.
+function writeManagedStorage() {
+  // A custom FOX_BRIDGE_HOME has its own key (tests use this), so leave Firefox's settings alone.
+  if (process.platform !== "darwin" || process.env.FOX_BRIDGE_HOME) return;
+  const content = JSON.stringify({
+    name: EXTENSION_ID,
+    description: "Fox Bridge settings, written by the Fox Bridge server",
+    type: "storage",
+    data: { token: TOKEN, port: PORT },
+  }, null, 2) + "\n";
+  try {
+    if (fs.existsSync(MANAGED_FILE) && fs.readFileSync(MANAGED_FILE, "utf8") === content) return;
+    fs.mkdirSync(path.dirname(MANAGED_FILE), { recursive: true });
+    fs.writeFileSync(MANAGED_FILE, content, { mode: 0o600 });
+    log("key written for Firefox:", MANAGED_FILE);
+  } catch (err) {
+    log("could not write", MANAGED_FILE, err.message);
+  }
+}
+writeManagedStorage();
+
+function safeEqual(a, b) {
+  const ab = Buffer.from(a), bb = Buffer.from(b);
+  return ab.length === bb.length && crypto.timingSafeEqual(ab, bb);
+}
+
+// ---------- Waiting for answers ----------
+
+let nextId = 1;
+const pending = new Map(); // id -> { resolve, reject, timer }
+
+function waitFor(id, label) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      reject(new Error(`Firefox did not answer "${label}" in ${COMMAND_TIMEOUT_MS / 1000} s`));
+    }, COMMAND_TIMEOUT_MS);
+    pending.set(id, { resolve, reject, timer });
+  });
+}
+
+function settle(msg) {
+  const waiter = pending.get(msg.id);
+  if (!waiter) return;
+  pending.delete(msg.id);
+  clearTimeout(waiter.timer);
+  if (msg.error) waiter.reject(new Error(msg.error));
+  else waiter.resolve(msg.result);
+}
+
+function rejectAll(reason) {
+  for (const [id, waiter] of pending) {
+    clearTimeout(waiter.timer);
+    waiter.reject(new Error(reason));
+    pending.delete(id);
+  }
+}
+
+// ---------- Hub or relay ----------
+
+let role = "starting"; // starting | hub | relay
+let extension = null; // hub only: the authorized extension socket
+let hubSocket = null; // relay only: the socket to the hub
+
+const NOT_CONNECTED =
+  "Firefox is not connected. Open Firefox, click the Fox Bridge icon and check that it says Connected.";
+
+function start() {
+  const wss = new WebSocketServer({
+    host: "127.0.0.1", // only this computer can connect
+    port: PORT,
+    // Browsers always send an Origin header, so web pages can't pretend to be us.
+    // The extension sends moz-extension://..., other Fox Bridge copies send none.
+    verifyClient: ({ origin }) => origin === undefined || origin.startsWith("moz-extension://"),
+  });
+  wss.on("listening", () => {
+    role = "hub";
+    log(`hub: listening on ws://127.0.0.1:${PORT}`);
+  });
+  wss.on("error", (err) => {
+    if (err.code === "EADDRINUSE") becomeRelay();
+    else log("server error:", err.message);
+  });
+  wss.on("connection", onHubConnection);
+}
+
+// The hub accepts the extension and relays, after checking the key.
+function onHubConnection(ws, req) {
+  const fromExtension = req.headers.origin !== undefined;
+  let authorized = false;
+  const authTimer = setTimeout(() => ws.close(4001, "no hello"), 5000);
+
+  ws.on("message", async (raw) => {
+    let msg;
+    try { msg = JSON.parse(raw.toString()); } catch { return; }
+
+    if (!authorized) {
+      clearTimeout(authTimer);
+      if (msg.type !== "hello" || !safeEqual(String(msg.token || ""), TOKEN)) {
+        ws.close(4003, "bad token");
+        return;
+      }
+      authorized = true;
+      if (fromExtension) {
+        if (extension) extension.close(4000, "replaced by a new connection");
+        extension = ws;
+        log("extension connected");
+      }
+      ws.send(JSON.stringify({ type: "welcome" }));
+      return;
+    }
+
+    if (fromExtension) return settle(msg);
+
+    // A relay asks the hub to run a command.
+    try {
+      const result = await hubCall(msg.method, msg.params);
+      ws.send(JSON.stringify({ id: msg.id, result }));
+    } catch (err) {
+      ws.send(JSON.stringify({ id: msg.id, error: err.message }));
+    }
+  });
+
+  ws.on("close", () => {
+    clearTimeout(authTimer);
+    if (extension === ws) {
+      extension = null;
+      rejectAll("Firefox disconnected");
+      log("extension disconnected");
+    }
+  });
+}
+
+function hubCall(method, params = {}) {
+  if (method === "__status") return Promise.resolve(Boolean(extension));
+  if (!extension) return Promise.reject(new Error(NOT_CONNECTED));
+  const id = nextId++;
+  const answer = waitFor(id, method);
+  extension.send(JSON.stringify({ id, method, params }));
+  return answer;
+}
+
+// Another copy owns the port: connect to it and send commands through it.
+function becomeRelay() {
+  role = "relay";
+  const ws = new WebSocket(`ws://127.0.0.1:${PORT}`);
+  ws.on("open", () => ws.send(JSON.stringify({ type: "hello", token: TOKEN, role: "relay" })));
+  ws.on("message", (raw) => {
+    let msg;
+    try { msg = JSON.parse(raw.toString()); } catch { return; }
+    if (msg.type === "welcome") {
+      hubSocket = ws;
+      log("relay: connected to the hub");
+      return;
+    }
+    settle(msg);
+  });
+  ws.on("close", () => {
+    if (hubSocket === ws) hubSocket = null;
+    rejectAll("Lost connection to the Fox Bridge hub, retrying");
+    // Try to become the hub. A small random delay keeps copies from colliding.
+    role = "starting";
+    setTimeout(start, 500 + Math.random() * 1000);
+  });
+  ws.on("error", () => {}); // "close" follows and handles it
+}
+
+// Send one command to Firefox, directly (hub) or through the hub (relay).
+function call(method, params = {}) {
+  if (role === "hub") return hubCall(method, params);
+  if (role === "relay" && hubSocket) {
+    const id = nextId++;
+    const answer = waitFor(id, method);
+    hubSocket.send(JSON.stringify({ id, method, params }));
+    return answer;
+  }
+  return Promise.reject(new Error("Fox Bridge is starting up, try again in a few seconds."));
+}
+
+start();
+
+// ---------- MCP tools ----------
+// Few tools with short descriptions and short answers, to save Claude's context.
+// The extension commands stay the same; these tools only combine them.
+
+// Claude sees these instructions at the start of every chat, even before it
+// loads the tools. They tell it that Fox Bridge is the way into Firefox.
+const INSTRUCTIONS = [
+  "Fox Bridge controls the user's own Firefox through an extension the user built and installed.",
+  "Use these tools for any task in Firefox, including tabs the user already has open.",
+  "The built-in browser and Claude in Chrome cannot see Firefox tabs, so do not use them instead.",
+  "If the tools are deferred, load them with ToolSearch query",
+  '"select:mcp__fox-bridge__status,mcp__fox-bridge__tabs,mcp__fox-bridge__navigate,mcp__fox-bridge__read,mcp__fox-bridge__act,mcp__fox-bridge__screenshot".',
+  "To save context, find a tab with tabs list and a query instead of listing all windows, and read page text in parts.",
+].join(" ");
+
+const mcp = new McpServer({ name: "fox-bridge", version: "0.3.2" }, { instructions: INSTRUCTIONS });
+
+const text = (value) => ({ content: [{ type: "text", text: String(value) }] });
+const fail = (err) => ({ content: [{ type: "text", text: `Error: ${err.message}` }], isError: true });
+const run = (fn) => async (args) => {
+  try { return await fn(args); } catch (err) { return fail(err); }
+};
+
+const TEXT_LIMIT = 8000; // characters of page text per call
+const ELEMENT_LIMIT = 100; // elements per read_page call
+
+// Long URLs (search queries, tokens) waste space; keep the start.
+const shortUrl = (url = "") => (url.length > 80 ? url.slice(0, 77) + "..." : url);
+const tabLine = (t) => `${t.id}${t.active ? " *" : ""} | ${t.title} | ${shortUrl(t.url)}`;
+
+const tabId = z.number().int().optional().describe("Tab id. Default: active tab.");
+
+mcp.registerTool("status", {
+  description: "Is Firefox connected?",
+  inputSchema: {},
+}, run(async () => {
+  const connected = await call("__status");
+  return text(connected ? "Connected." : `Waiting for Firefox on port ${PORT}.`);
+}));
+
+mcp.registerTool("tabs", {
+  description: "Firefox tabs. list: front window only unless all=true; * marks the active tab.",
+  inputSchema: {
+    action: z.enum(["list", "new", "close", "activate"]),
+    tabId: z.number().int().optional().describe("For close and activate."),
+    url: z.string().optional().describe("For new."),
+    query: z.string().optional().describe("For list: only tabs whose title or URL contains this."),
+    all: z.boolean().optional().describe("For list: all windows."),
+  },
+}, run(async ({ action, tabId, url, query, all }) => {
+  if (action === "list") {
+    const tabs = await call("tabs_list", { query, current_window: !all });
+    return text(tabs.length ? tabs.map(tabLine).join("\n") : "No tabs match.");
+  }
+  if (action === "new") return text(tabLine(await call("tab_new", { url })));
+  if (tabId === undefined) throw new Error(`tabId is needed for ${action}`);
+  if (action === "close") return text(await call("tab_close", { tabId }));
+  return text(tabLine(await call("tab_activate", { tabId })));
+}));
+
+mcp.registerTool("navigate", {
+  description: 'Open a URL in a tab and wait for it. "back"/"forward" move in history.',
+  inputSchema: { url: z.string(), tabId },
+}, run(async (args) => text(tabLine(await call("navigate", args)))));
+
+mcp.registerTool("read", {
+  description: "Read a page. text: visible text. elements: links, buttons, fields with refs. find: elements matching query.",
+  inputSchema: {
+    mode: z.enum(["text", "elements", "find"]),
+    query: z.string().optional().describe("For find."),
+    offset: z.number().int().optional().describe("For text: start from this character."),
+    tabId,
+  },
+}, run(async ({ mode, query, offset = 0, tabId }) => {
+  if (mode === "find") {
+    if (!query) throw new Error("query is needed for find");
+    return text(await call("find", { query, tabId }));
+  }
+  if (mode === "elements") return text(await call("read_page", { max_items: ELEMENT_LIMIT, tabId }));
+  // Ask for one extra character to know if more text follows.
+  const full = await call("get_page_text", { max_chars: offset + TEXT_LIMIT + 1, tabId });
+  const [head, ...rest] = full.split("\n\n");
+  const body = rest.join("\n\n");
+  const part = body.slice(offset, offset + TEXT_LIMIT);
+  const more = body.length > offset + TEXT_LIMIT ? `\n[more: offset=${offset + TEXT_LIMIT}]` : "";
+  return text(`${head}\n\n${part}${more}`);
+}));
+
+mcp.registerTool("act", {
+  description: "Do something on a page: click (ref or x,y), type (into ref or focused field; picks dropdown options; no password fields), key (e.g. Enter, Escape, Tab), scroll.",
+  inputSchema: {
+    action: z.enum(["click", "type", "key", "scroll"]),
+    ref: z.string().optional().describe('Element ref from read, e.g. "ref_12".'),
+    x: z.number().optional(),
+    y: z.number().optional(),
+    text: z.string().optional().describe("For type."),
+    clear: z.boolean().optional().describe("For type: replace the current value."),
+    key: z.string().optional().describe("For key."),
+    direction: z.enum(["up", "down", "left", "right"]).optional().describe("For scroll."),
+    amount: z.number().optional().describe("For scroll: screens, default 1."),
+    tabId,
+  },
+}, run(async ({ action, ...p }) => {
+  if (action === "type" && p.text === undefined) throw new Error("text is needed for type");
+  if (action === "key" && !p.key) throw new Error("key is needed for key");
+  const method = { click: "click", type: "type", key: "press_key", scroll: "scroll" }[action];
+  return text(await call(method, p));
+}));
+
+mcp.registerTool("screenshot", {
+  description: "Screenshot of the visible part of a tab (brings it to the front). Pixels match click x,y.",
+  inputSchema: { tabId },
+}, run(async (args) => {
+  const dataUrl = await call("screenshot", args);
+  const base64 = String(dataUrl).replace(/^data:image\/\w+;base64,/, "");
+  return { content: [{ type: "image", data: base64, mimeType: "image/png" }] };
+}));
+
+await mcp.connect(new StdioServerTransport());
+log("MCP server ready");

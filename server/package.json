@@ -1,0 +1,29 @@
+{
+  "name": "fox-bridge-server",
+  "version": "0.3.2",
+  "description": "MCP server that lets Claude control Firefox through the Fox Bridge extension",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "start": "node --env-file-if-exists=.env index.js",
+    "test": "node --test test-server.mjs",
+    "lint": "npx web-ext@10 lint --source-dir ../extension",
+    "build": "npx web-ext@10 build --source-dir ../extension --artifacts-dir ../web-ext-artifacts"
+  },
+  "keywords": ["mcp", "model-context-protocol", "claude", "firefox", "browser-automation"],
+  "author": "Vladyslav Berezhnyi",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vladber-work/fox-bridge.git",
+    "directory": "server"
+  },
+  "engines": {
+    "node": ">=22.9"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.1",
+    "ws": "^8.23.2",
+    "zod": "^4.6.7"
+  }
+}

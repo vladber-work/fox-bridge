@@ -1,0 +1,18 @@
+# Node.js
+node_modules/
+*.log
+
+# Local settings and secrets
+.env
+.env.*
+!.env.example
+
+# Firefox extension builds
+web-ext-artifacts/
+*.xpi
+*.zip
+
+# macOS and editors
+.DS_Store
+.vscode/
+.idea/

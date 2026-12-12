@@ -1,0 +1,170 @@
+# Fox Bridge
+
+Fox Bridge lets Claude use your everyday Firefox. Claude can read pages, click, type, switch tabs and take screenshots, including in tabs you already have open.
+
+It has two parts: a Firefox extension and a small local server that speaks the [Model Context Protocol](https://modelcontextprotocol.io) (MCP).
+
+This is an unofficial project. It is not made or endorsed by Anthropic or Mozilla.
+
+<!-- Demo: save a GIF as docs/demo.gif, then replace this comment with: ![Fox Bridge demo](docs/demo.gif) -->
+
+## How it works
+
+```
+Claude  <-- MCP over stdin/stdout -->  server/index.js  <-- WebSocket on 127.0.0.1:17320 -->  Firefox extension  -->  tabs
+```
+
+1. Claude starts the server and gets its tools.
+2. The extension connects to the server and proves it knows the secret key.
+3. Claude calls a tool, the server passes the command to the extension, and the extension runs it in a tab.
+
+Every Claude chat starts its own copy of the server. The first copy becomes the **hub**: it owns the port and the connection to Firefox. Other copies become **relays** that send their commands through the hub. When the hub closes, a relay takes its place.
+
+### Project structure
+
+| Path | What it does |
+|---|---|
+| `extension/manifest.json` | Name, version and permissions |
+| `extension/background.js` | Keeps the connection to the server and runs tab commands |
+| `extension/content.js` | Runs inside a page: finds elements, clicks, types, scrolls |
+| `extension/popup.html`, `extension/popup.js` | Toolbar popup: status, key, port, on/off switch |
+| `server/index.js` | MCP server, hub and relay logic |
+| `server/test-server.mjs` | Tests that run without Firefox |
+
+## Tools
+
+| Tool | What it does |
+|---|---|
+| `status` | Tells if Firefox is connected |
+| `tabs` | Lists tabs (front window by default), opens, closes and activates them |
+| `navigate` | Opens a URL, or goes back and forward |
+| `read` | Reads page text (8000 characters at a time), lists up to 100 elements, or finds elements by text |
+| `act` | Clicks, types, presses a key or scrolls |
+| `screenshot` | Takes a picture of the visible part of a tab |
+
+Tool descriptions and answers are short on purpose, so they take little room in Claude's context.
+
+## Setup
+
+You need Firefox 142 or newer, Node.js 22.9 or newer, and Claude Code or the Claude desktop app. The project was tested on macOS only.
+
+### 1. Install the server
+
+```bash
+git clone https://github.com/vladber-work/fox-bridge.git
+cd fox-bridge/server
+npm install
+```
+
+### 2. Connect it to Claude
+
+**Claude Code:**
+
+```bash
+claude mcp add -s user fox-bridge -- node /full/path/to/fox-bridge/server/index.js
+```
+
+**Claude desktop app:** open Settings, Developer, Edit Config, and add this to `claude_desktop_config.json`. If the app cannot find `node`, use the full path that `which node` prints.
+
+```json
+{
+  "mcpServers": {
+    "fox-bridge": {
+      "command": "node",
+      "args": ["/full/path/to/fox-bridge/server/index.js"]
+    }
+  }
+}
+```
+
+Restart Claude. It starts the server by itself.
+
+### 3. Load the extension
+
+1. Open `about:debugging#/runtime/this-firefox` in Firefox.
+2. Click "Load Temporary Add-on" and pick `extension/manifest.json`.
+3. Click the Fox Bridge icon. It should say "Connected".
+
+Firefox removes temporary extensions when it restarts. To keep it, see [Permanent install](#permanent-install).
+
+### 4. Set the key (not needed on macOS)
+
+On macOS the server writes the key to Firefox's managed storage folder, and the extension picks it up by itself. The popup shows "Set automatically".
+
+On other systems, copy the key from `~/.fox-bridge/token`, paste it into the popup and click Save.
+
+### Try it
+
+Ask Claude: "List my Firefox tabs" or "Read the page I have open in Firefox".
+
+### Settings
+
+Both settings are optional environment variables.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `FOX_BRIDGE_PORT` | `17320` | Port for the local WebSocket. Use the same value for every Claude app |
+| `FOX_BRIDGE_HOME` | `~/.fox-bridge` | Folder for the key. With a custom folder, paste the key and port into the popup by hand |
+
+Set them where you register the server: `-e FOX_BRIDGE_PORT=18000` in `claude mcp add`, or `"env"` in the desktop config. A `.env` file (see `server/.env.example`) is read only by `npm start`.
+
+### Permanent install
+
+Firefox keeps only extensions signed by Mozilla. To sign your own copy:
+
+1. Change the `id` in `extension/manifest.json` and `EXTENSION_ID` in `server/index.js` to the same new value. The current id belongs to the author's signed copy.
+2. Run `npm run lint` and `npm run build` in `server/`.
+3. Upload the archive from `web-ext-artifacts/` to the [Developer Hub](https://addons.mozilla.org/developers/) and choose "On your own".
+4. Open the signed `.xpi` file in Firefox.
+
+## Security
+
+Fox Bridge gives an AI access to a browser where you are signed in. Please read this part before you use it.
+
+**What protects you**
+
+* **Local only.** The server listens on `127.0.0.1`, so other computers cannot connect to it.
+* **Secret key.** Every connection must send a random 48 character key. The server creates it on first run in a file that only your user can read. The key is never stored in this repository.
+* **Origin check.** Browsers add an Origin header to WebSocket requests. The server rejects regular web pages, even if they know the key.
+* **No typing into password fields.** The extension refuses to do it.
+* **Off switch.** Uncheck "Allow connection" in the popup and click Save to disconnect.
+
+**What the extension can access**
+
+| Permission | Why it is needed |
+|---|---|
+| `tabs` | See tab titles and URLs, open, close and switch tabs |
+| `<all_urls>` | Read and control pages on any site, take screenshots |
+| `storage` | Keep the key, port and on/off setting |
+
+Page text, tab titles, URLs and screenshots that Claude asks for are sent to Claude. The extension sends data only to the local server.
+
+**Risks to know about**
+
+* **Prompt injection.** A web page can contain text that tries to give Claude orders. Review actions before you approve them, and be careful on sites with email, money or private data.
+* **Programs on your computer.** A program that runs as your user can read the key file. The key does not protect you from malware.
+
+## Limits and known issues
+
+* Clicks and key presses are synthetic. Some sites, especially ones with bot protection, may ignore them.
+* Extensions cannot run on Firefox's own pages (`about:...`) or on addons.mozilla.org.
+* A screenshot shows only the visible part of a page and brings the tab to the front of its window.
+* Content inside iframes is not read.
+* Some sites replace a field when it gets focus (Wikipedia search, for example). Find the element again after the first click.
+* The server must run on the same computer as Firefox. Claude on the web cannot use it.
+
+## Development
+
+Run these in `server/`:
+
+```bash
+npm test        # server tests with a fake extension, Firefox is not needed
+npm run lint    # check the extension with Mozilla's web-ext
+npm run build   # pack the extension into web-ext-artifacts/
+```
+
+The tests check the key, the Origin check, the list of tools, the hub and relay, and what happens when the hub closes. They use a temporary folder and a free port, so they do not touch your real key.
+
+## License
+
+[MIT](LICENSE)
