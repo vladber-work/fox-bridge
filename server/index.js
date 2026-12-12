@@ -31,11 +31,30 @@ const log = (...args) => console.error("[fox-bridge]", ...args);
 
 // The secret key. Created once, then reused. Only the owner can read the file.
 function loadToken() {
-  if (fs.existsSync(TOKEN_FILE)) return fs.readFileSync(TOKEN_FILE, "utf8").trim();
-  fs.mkdirSync(CONFIG_DIR, { recursive: true, mode: 0o700 });
-  const token = crypto.randomBytes(24).toString("hex");
-  fs.writeFileSync(TOKEN_FILE, token + "\n", { mode: 0o600 });
+  if (!fs.existsSync(TOKEN_FILE)) createTokenFile();
+  const token = fs.readFileSync(TOKEN_FILE, "utf8").trim();
+  // An empty key would let anyone in, so stop instead of running without protection.
+  if (!/^[0-9a-f]{48}$/.test(token)) {
+    log(`key file is empty or damaged: ${TOKEN_FILE}. Delete it and start again to get a new key.`);
+    process.exit(1);
+  }
   return token;
+}
+
+// Several copies may start at the same moment. Each writes its key to its own
+// temporary file, then links it to the real name. Linking fails if the name is
+// taken, so exactly one key wins and nobody can read a half-written file.
+function createTokenFile() {
+  fs.mkdirSync(CONFIG_DIR, { recursive: true, mode: 0o700 });
+  const tempFile = `${TOKEN_FILE}.${process.pid}`;
+  fs.writeFileSync(tempFile, crypto.randomBytes(24).toString("hex") + "\n", { mode: 0o600 });
+  try {
+    fs.linkSync(tempFile, TOKEN_FILE);
+  } catch (err) {
+    if (err.code !== "EEXIST") throw err; // EEXIST: another copy was first, use its key
+  } finally {
+    fs.unlinkSync(tempFile);
+  }
 }
 const TOKEN = loadToken();
 
@@ -235,7 +254,7 @@ const INSTRUCTIONS = [
   "To save context, find a tab with tabs list and a query instead of listing all windows, and read page text in parts.",
 ].join(" ");
 
-const mcp = new McpServer({ name: "fox-bridge", version: "0.3.2" }, { instructions: INSTRUCTIONS });
+const mcp = new McpServer({ name: "fox-bridge", version: "0.3.3" }, { instructions: INSTRUCTIONS });
 
 const text = (value) => ({ content: [{ type: "text", text: String(value) }] });
 const fail = (err) => ({ content: [{ type: "text", text: `Error: ${err.message}` }], isError: true });

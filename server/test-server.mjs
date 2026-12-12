@@ -8,6 +8,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import WebSocket from "ws";
 import fs from "node:fs";
+import { spawn } from "node:child_process";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -144,4 +145,34 @@ test("gives Firefox the key and a custom port (macOS)", { skip: process.platform
   const { data } = JSON.parse(fs.readFileSync(file, "utf8"));
   const key = fs.readFileSync(path.join(home, ".fox-bridge", "token"), "utf8").trim();
   assert.deepEqual(data, { token: key, port: Number(customPort) });
+});
+
+test("refuses to start with an empty or damaged key file", async () => {
+  for (const content of ["", "\n", "too-short"]) {
+    const home = fs.mkdtempSync(path.join(tempDir, "bad-key-"));
+    const keyFile = path.join(home, "token");
+    fs.writeFileSync(keyFile, content);
+    const server = spawn(process.execPath, [serverFile], {
+      env: { ...process.env, FOX_BRIDGE_HOME: home, FOX_BRIDGE_PORT: await freePort() },
+      timeout: 5000, // a server that wrongly starts is stopped here
+    });
+    let stderr = "";
+    server.stderr.on("data", (chunk) => { stderr += chunk; });
+    const code = await new Promise((resolve) => server.on("close", resolve));
+    assert.equal(code, 1);
+    assert.match(stderr, /key file is empty or damaged/);
+    assert.equal(fs.readFileSync(keyFile, "utf8"), content); // left as it was
+  }
+});
+
+test("copies that start together on first run share one key", async () => {
+  // A race shows up only sometimes, so try several pairs. Run them one by one:
+  // on a busy machine the two copies rarely start at the same moment.
+  for (let round = 1; round <= 5; round++) {
+    const home = path.join(tempDir, `first-run-${round}`);
+    const env = { FOX_BRIDGE_HOME: home, FOX_BRIDGE_PORT: await freePort() };
+    const pair = await Promise.all([startChat(env), startChat(env)]);
+    for (const chat of pair) await waitForStatus(chat, /^Waiting/);
+    assert.deepEqual(fs.readdirSync(home), ["token"]); // no temporary files left
+  }
 });

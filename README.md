@@ -124,7 +124,7 @@ Fox Bridge gives an AI access to a browser where you are signed in. Please read 
 **What protects you**
 
 * **Local only.** The server listens on `127.0.0.1`, so other computers cannot connect to it.
-* **Secret key.** Every connection must send a random 48 character key. The server creates it on first run in a file that only your user can read. The key is never stored in this repository.
+* **Secret key.** Every connection must send a random 48 character key. The server creates it on first run in a file that only your user can read. The key is never stored in this repository. If the key file is empty or damaged, the server refuses to start.
 * **Origin check.** Browsers add an Origin header to WebSocket requests. The server rejects regular web pages, even if they know the key.
 * **No typing into password fields.** The extension refuses to do it.
 * **Off switch.** Uncheck "Allow connection" in the popup and click Save to disconnect.
@@ -163,7 +163,7 @@ npm run lint    # check the extension with Mozilla's web-ext
 npm run build   # pack the extension into web-ext-artifacts/
 ```
 
-The tests check the key, the Origin check, the list of tools, the hub and relay, and what happens when the hub closes. They use a temporary folder and a free port, so they do not touch your real key.
+The tests check the key (including two copies that start at the same moment), the Origin check, the list of tools, the hub and relay, and what happens when the hub closes. They use a temporary folder and a free port, so they do not touch your real key.
 
 ## License
 
