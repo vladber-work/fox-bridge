@@ -40,7 +40,8 @@ flowchart LR
 | `extension/content.js` | Runs inside a page: finds elements, clicks, types, scrolls |
 | `extension/popup.html`, `extension/popup.js` | Toolbar popup: status, key, port, on/off switch |
 | `server/index.js` | MCP server, hub and relay logic |
-| `server/test-server.mjs` | Tests that run without Firefox |
+| `server/test-server.mjs` | Server tests with a fake extension |
+| `server/test-firefox.mjs` | Tests of the whole chain in a real Firefox |
 
 ## Tools
 
@@ -69,7 +70,7 @@ Tool descriptions and answers are short on purpose, so they take little room in 
 
 ## Setup
 
-You need Firefox 142 or newer, Node.js 22.9 or newer, and Claude Code or the Claude desktop app. With a real Firefox, the project was tested on macOS only. The server tests also pass on Linux.
+You need Firefox 142 or newer, Node.js 22.9 or newer, and Claude Code or the Claude desktop app. Daily use was tested on macOS only. The automated tests also pass on Linux.
 
 ### 1. Install the server
 
@@ -193,14 +194,17 @@ If Claude says that the server failed to start, look for "key file is empty or d
 Run these in `server/`:
 
 ```bash
-npm test        # server tests with a fake extension, Firefox is not needed
-npm run lint    # check the extension with Mozilla's web-ext
-npm run build   # pack the extension into web-ext-artifacts/
+npm test               # server tests with a fake extension, Firefox is not needed
+npm run test:firefox   # tests in a real Firefox, without a window
+npm run lint           # check the extension with Mozilla's web-ext
+npm run build          # pack the extension into web-ext-artifacts/
 ```
 
-The tests check the key (including two copies that start at the same moment), the Origin check, the list of tools, the hub and relay, what happens when the hub closes, a busy port, and a clean exit. They use a temporary folder and a free port, so they do not touch your real key.
+The server tests check the key (including two copies that start at the same moment), the Origin check, the list of tools, the hub and relay, what happens when the hub closes, a busy port, and a clean exit. They use a temporary folder and a free port, so they do not touch your real key.
 
-GitHub Actions runs the tests on Linux and macOS and checks the extension on every push to `main` and on pull requests.
+The Firefox tests start Firefox with a new empty profile and a temporary copy of the extension. The real server, the real extension and a local web page work together. Only Claude is replaced by a test client. If Firefox is not in the usual place, set its path in the `FIREFOX` variable.
+
+GitHub Actions runs the server tests on Linux and macOS, runs the Firefox tests on Linux and checks the extension on every push to `main` and on pull requests.
 
 ## License
 

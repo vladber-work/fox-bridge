@@ -153,7 +153,8 @@ if (!window.__foxBridge) {
     if (el.focus) el.focus();
     mouse(el, "pointerup", x, y);
     mouse(el, "mouseup", x, y);
-    el.click();
+    if (el.click) el.click();
+    else mouse(el, "click", x, y); // SVG elements have no click()
     return "Clicked " + describe(el);
   }
 

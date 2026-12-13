@@ -4,8 +4,6 @@
 // Run: cd server && npm test
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import WebSocket from "ws";
 import fs from "node:fs";
 import http from "node:http";
@@ -13,45 +11,10 @@ import { spawn } from "node:child_process";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { callText, callTool, closeChats, freePort, serverFile, startChat, waitForStatus } from "./test-helpers.mjs";
 
-const serverFile = fileURLToPath(new URL("./index.js", import.meta.url));
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "fox-bridge-test-"));
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const chats = [];
 let port, token, chatA, chatB;
-
-function freePort() {
-  return new Promise((resolve) => {
-    const probe = net.createServer().listen(0, "127.0.0.1", () => {
-      const { port } = probe.address();
-      probe.close(() => resolve(String(port)));
-    });
-  });
-}
-
-async function startChat(env) {
-  const client = new Client({ name: "test", version: "1" });
-  await client.connect(new StdioClientTransport({
-    command: process.execPath, args: [serverFile], env: { ...process.env, ...env }, stderr: "ignore",
-  }));
-  chats.push(client);
-  return client;
-}
-
-const callTool = (client, name, args = {}) => client.callTool({ name, arguments: args });
-const callText = async (...args) => (await callTool(...args)).content[0].text;
-
-// Repeats a status check until it matches, instead of guessing how long to sleep.
-async function waitForStatus(client, pattern) {
-  let status;
-  for (let i = 0; i < 50; i++) {
-    status = await callText(client, "status");
-    if (pattern.test(status)) return;
-    await sleep(100);
-  }
-  assert.match(status, pattern);
-}
 
 // Connects and says hello. Returns the outcome and the open socket.
 function connect(origin, key) {
@@ -88,7 +51,7 @@ before(async () => {
 });
 
 after(async () => {
-  await Promise.all(chats.map((chat) => chat.close()));
+  await closeChats();
   fs.rmSync(tempDir, { recursive: true, force: true });
 });
 

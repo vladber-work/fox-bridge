@@ -124,6 +124,8 @@ function waitForLoad(tabId) {
 }
 
 function normalizeUrl(url) {
+  // Local development servers rarely have https.
+  if (/^(localhost|127\.0\.0\.1)([:/]|$)/i.test(url)) return "http://" + url;
   if (/^[a-z][a-z0-9+.-]*:/i.test(url)) return url;
   return "https://" + url;
 }
@@ -151,8 +153,8 @@ const SETTLE_MS = 400;
 
 async function settle(tabId) {
   await new Promise((r) => setTimeout(r, SETTLE_MS));
-  const tab = await browser.tabs.get(tabId);
-  if (tab.status === "loading") await waitForLoad(tabId);
+  const tab = await browser.tabs.get(tabId).catch(() => null); // the action may have closed the tab
+  if (tab && tab.status === "loading") await waitForLoad(tabId);
 }
 
 async function runCommand(method, p) {

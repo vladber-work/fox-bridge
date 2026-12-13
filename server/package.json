@@ -7,6 +7,7 @@
   "scripts": {
     "start": "node --env-file-if-exists=.env index.js",
     "test": "node --test test-server.mjs",
+    "test:firefox": "node --test test-firefox.mjs",
     "lint": "npx web-ext@10 lint --source-dir ../extension",
     "build": "npx web-ext@10 build --source-dir ../extension --artifacts-dir ../web-ext-artifacts"
   },
