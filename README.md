@@ -8,7 +8,9 @@ It has two parts: a Firefox extension and a small local server that speaks the [
 
 This is an unofficial project. It is not made or endorsed by Anthropic or Mozilla.
 
-<!-- Demo: save a GIF as docs/demo.gif, then replace this comment with: ![Fox Bridge demo](docs/demo.gif) -->
+![Claude uses the search field on Wikipedia in Firefox, opens an article and answers a question about it](docs/demo.gif)
+
+*A real run with Claude Code. The commands and the answer are unchanged. The chat panel and the orange frame were drawn for the recording, and the pauses are longer so you can read it.*
 
 ## How it works
 
