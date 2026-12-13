@@ -20,7 +20,16 @@ Claude  <-- MCP over stdin/stdout -->  server/index.js  <-- WebSocket on 127.0.0
 2. The extension connects to the server and proves it knows the secret key.
 3. Claude calls a tool, the server passes the command to the extension, and the extension runs it in a tab.
 
-Every Claude chat starts its own copy of the server. The first copy becomes the **hub**: it owns the port and the connection to Firefox. Other copies become **relays** that send their commands through the hub. When the hub closes, a relay takes its place.
+Every Claude chat starts its own copy of the server, but only one program can own the port. The first copy becomes the **hub**: it owns the port and the connection to Firefox. Other copies become **relays** that send their commands through the hub. When the hub closes, a relay takes its place.
+
+```mermaid
+flowchart LR
+    A[Claude chat A] -- MCP --> H[Server copy 1: hub]
+    B[Claude chat B] -- MCP --> R[Server copy 2: relay]
+    R -- WebSocket --> H
+    H -- WebSocket --> E[Firefox extension]
+    E --> T[Tabs]
+```
 
 ### Project structure
 
@@ -45,6 +54,18 @@ Every Claude chat starts its own copy of the server. The first copy becomes the 
 | `screenshot` | Takes a picture of the visible part of a tab |
 
 Tool descriptions and answers are short on purpose, so they take little room in Claude's context.
+
+## Design decisions
+
+**Why a hub and relays?** The simplest design, one server per chat, breaks with two chats: the second copy cannot open the same port. A separate background service would fix that, but the user would have to install and start it. With a hub and relays there is nothing extra to run.
+
+**Why only six tools?** Claude receives tool descriptions as part of its context. A few tools with an `action` or `mode` option need less text than one tool for every action. For the same reason page text comes in parts and tab lists show the front window by default.
+
+**Why element refs?** `read` gives each element a short name such as `ref_12`, and `act` uses that name. This is more reliable than screen coordinates, which change when the page scrolls. Coordinates still work for things without a ref, such as a canvas.
+
+**Why does the server stop when the key file is damaged?** An empty key would match an empty answer and let anyone in. It is safer to stop than to run without protection.
+
+**Why Manifest V2?** The extension must keep a WebSocket open all the time. Firefox supports persistent background pages only in Manifest V2. In Manifest V3 it [unloads idle background scripts](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Background_scripts), and the documentation does not promise that an open WebSocket prevents this.
 
 ## Setup
 
@@ -144,14 +165,14 @@ Page text, tab titles, URLs and screenshots that Claude asks for are sent to Cla
 **Risks to know about**
 
 * **Prompt injection.** A web page can contain text that tries to give Claude orders. Review actions before you approve them, and be careful on sites with email, money or private data.
-* **Programs on your computer.** A program that runs as your user can read the key file. The key does not protect you from malware.
+* **Programs on your computer.** A program that runs as your user can read the key file. The key does not protect you from malware. Also, a program that takes the port before the server starts can receive the key, because the key is sent when connecting.
 
 ## Limits and known issues
 
 * Clicks and key presses are synthetic. Some sites, especially ones with bot protection, may ignore them.
 * Extensions cannot run on Firefox's own pages (`about:...`) or on addons.mozilla.org.
 * A screenshot shows only the visible part of a page and brings the tab to the front of its window.
-* Content inside iframes is not read.
+* Content inside iframes and Shadow DOM (used by some web components) is not read.
 * Some sites replace a field when it gets focus (Wikipedia search, for example). Find the element again after the first click.
 * The server must run on the same computer as Firefox. Claude on the web cannot use it.
 
