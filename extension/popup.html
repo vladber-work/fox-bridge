@@ -10,7 +10,7 @@
     #status.connected { background: #e3f2e5; color: #1b5e20; }
     #status.bad { background: #fde8e8; color: #b71c1c; }
     label { display: block; margin: 8px 0 2px; }
-    input[type=text], input[type=password], input[type=number] { width: 100%; box-sizing: border-box; padding: 4px; }
+    input[type=text], input[type=password], input[type=number], textarea { width: 100%; box-sizing: border-box; padding: 4px; }
     .row { display: flex; align-items: center; gap: 6px; margin-top: 10px; }
     button { margin-top: 10px; padding: 5px 12px; }
   </style>
@@ -25,6 +25,9 @@
 
   <label for="port">Port</label>
   <input id="port" type="number" min="1024" max="65535">
+
+  <label for="blocked">Blocked sites, one per line (Claude cannot read or control them)</label>
+  <textarea id="blocked" rows="3" placeholder="bank.com"></textarea>
 
   <div class="row">
     <input id="enabled" type="checkbox">

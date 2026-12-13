@@ -38,7 +38,7 @@ flowchart LR
 | `extension/manifest.json` | Name, version and permissions |
 | `extension/background.js` | Keeps the connection to the server and runs tab commands |
 | `extension/content.js` | Runs inside a page: finds elements, clicks, types, scrolls |
-| `extension/popup.html`, `extension/popup.js` | Toolbar popup: status, key, port, on/off switch |
+| `extension/popup.html`, `extension/popup.js` | Toolbar popup: status, key, port, blocked sites, on/off switch |
 | `server/index.js` | MCP server, hub and relay logic |
 | `server/test-server.mjs` | Server tests with a fake extension |
 | `server/test-firefox.mjs` | Tests of the whole chain in a real Firefox |
@@ -156,6 +156,7 @@ Fox Bridge gives an AI access to a browser where you are signed in. Please read 
 * **Local only.** The server listens on `127.0.0.1`, so other computers cannot connect to it.
 * **Secret key.** Both sides of every connection must prove that they know a random 48 character key. The key itself is never sent. The server creates it on first run in a file that only your user can read. The key is never stored in this repository. If the key file is empty or damaged, the server refuses to start.
 * **Origin check.** Browsers add an Origin header to WebSocket requests. The server rejects regular web pages, even if they know the key.
+* **Blocked sites.** Add your bank or email in the popup and click Save. Claude cannot read, control, screenshot or open these sites and their subdomains, and the tab list hides their titles and addresses. The list is empty at first.
 * **No typing into password fields.** The extension refuses to do it.
 * **Off switch.** Uncheck "Allow connection" in the popup and click Save to disconnect.
 
@@ -165,13 +166,13 @@ Fox Bridge gives an AI access to a browser where you are signed in. Please read 
 |---|---|
 | `tabs` | See tab titles and URLs, open, close and switch tabs |
 | `<all_urls>` | Read and control pages on any site, take screenshots |
-| `storage` | Keep the key, port and on/off setting |
+| `storage` | Keep the key, port, on/off setting and blocked sites |
 
 Page text, tab titles, URLs and screenshots that Claude asks for are sent to Claude. The extension sends data only to the local server.
 
 **Risks to know about**
 
-* **Prompt injection.** A web page can contain text that tries to give Claude orders. Review actions before you approve them, and be careful on sites with email, money or private data.
+* **Prompt injection.** A web page can contain text that tries to give Claude orders. Review actions before you approve them, and block sites with email, money or private data. The list of blocked sites checks the address of the tab. It does not cover a blocked site shown inside a frame on another page, and a click on another site can still open a blocked site, but Claude cannot see or use it there.
 * **Programs on your computer.** A program that runs as your user can read the key file. The key does not protect you from malware. A program that cannot read the key file, for example one started by another user, can still take the port first. It cannot get the key or send commands, but it can stop Fox Bridge from connecting.
 
 ## Limits and known issues
@@ -192,6 +193,7 @@ Ask Claude for the Fox Bridge status. It tells what is wrong:
 | Waiting for Firefox | Open Firefox, click the Fox Bridge icon and check the status in the popup |
 | Port is used by another program | Close that program, or choose another port with `FOX_BRIDGE_PORT` |
 | Uses a different key or an older version | Restart all Claude apps and use the same `FOX_BRIDGE_HOME` in each |
+| The user blocked this site | Remove the site from the list in the popup if Claude should use it |
 | Extension is too old | Install extension 0.3.0 or newer |
 
 If Claude says that the server failed to start, look for "key file is empty or damaged" in the server log. Delete the key file and restart Claude to get a new key.

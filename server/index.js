@@ -335,9 +335,13 @@ const tabLine = (t) => `${t.id}${t.active ? " *" : ""} | ${t.title} | ${shortUrl
 
 const tabId = z.number().int().optional().describe("Tab id. Default: active tab.");
 
+// Hints for MCP clients. Tools without a hint count as able to change things.
+const READ_ONLY = { readOnlyHint: true };
+
 mcp.registerTool("status", {
   description: "Is Firefox connected?",
   inputSchema: {},
+  annotations: READ_ONLY,
 }, run(async () => {
   const connected = await call("__status");
   return text(connected ? "Connected." : `Waiting for Firefox on port ${PORT}.`);
@@ -376,6 +380,7 @@ mcp.registerTool("read", {
     offset: z.number().int().optional().describe("For text: start from this character."),
     tabId,
   },
+  annotations: READ_ONLY,
 }, run(async ({ mode, query, offset = 0, tabId }) => {
   if (mode === "find") {
     if (!query) throw new Error("query is needed for find");
@@ -415,6 +420,7 @@ mcp.registerTool("act", {
 mcp.registerTool("screenshot", {
   description: "Screenshot of the visible part of a tab (brings it to the front). Pixels match click x,y.",
   inputSchema: { tabId },
+  annotations: { readOnlyHint: false, destructiveHint: false }, // it may switch tabs
 }, run(async (args) => {
   const dataUrl = await call("screenshot", args);
   const base64 = String(dataUrl).replace(/^data:image\/\w+;base64,/, "");
