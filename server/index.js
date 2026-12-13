@@ -25,6 +25,7 @@ const MANAGED_FILE = path.join(
   os.homedir(), "Library", "Application Support", "Mozilla", "ManagedStorage", `${EXTENSION_ID}.json`
 );
 const COMMAND_TIMEOUT_MS = 30000;
+const HUB_TIMEOUT_MS = 3000; // how long a relay waits for the hub to accept it
 
 // stdout belongs to MCP, so all logs go to stderr.
 const log = (...args) => console.error("[fox-bridge]", ...args);
@@ -121,6 +122,13 @@ function rejectAll(reason) {
 let role = "starting"; // starting | hub | relay
 let extension = null; // hub only: the authorized extension socket
 let hubSocket = null; // relay only: the socket to the hub
+let problem = null; // why this copy cannot connect, or null
+
+// Tools show the problem to the user. Retries repeat, so log it only when it changes.
+function setProblem(next) {
+  if (next && next !== problem) log(next);
+  problem = next;
+}
 
 const NOT_CONNECTED =
   "Firefox is not connected. Open Firefox, click the Fox Bridge icon and check that it says Connected.";
@@ -135,11 +143,12 @@ function start() {
   });
   wss.on("listening", () => {
     role = "hub";
+    setProblem(null);
     log(`hub: listening on ws://127.0.0.1:${PORT}`);
   });
   wss.on("error", (err) => {
     if (err.code === "EADDRINUSE") becomeRelay();
-    else log("server error:", err.message);
+    else setProblem(`Cannot open port ${PORT}: ${err.message}`);
   });
   wss.on("connection", onHubConnection);
 }
@@ -204,25 +213,35 @@ function hubCall(method, params = {}) {
 function becomeRelay() {
   role = "relay";
   const ws = new WebSocket(`ws://127.0.0.1:${PORT}`);
+  let hubIsGone = false;
+  // Another program may accept the connection and never answer.
+  const welcomeTimer = setTimeout(() => ws.terminate(), HUB_TIMEOUT_MS);
   ws.on("open", () => ws.send(JSON.stringify({ type: "hello", token: TOKEN, role: "relay" })));
   ws.on("message", (raw) => {
     let msg;
     try { msg = JSON.parse(raw.toString()); } catch { return; }
     if (msg.type === "welcome") {
+      clearTimeout(welcomeTimer);
       hubSocket = ws;
+      setProblem(null);
       log("relay: connected to the hub");
       return;
     }
     settle(msg);
   });
-  ws.on("close", () => {
+  ws.on("close", (code) => {
+    clearTimeout(welcomeTimer);
     if (hubSocket === ws) hubSocket = null;
+    else if (code === 4003) setProblem(`The Fox Bridge copy on port ${PORT} uses a different key. Use the same FOX_BRIDGE_HOME everywhere and restart Claude.`);
+    else if (!hubIsGone) setProblem(`Port ${PORT} is used by another program. Close it, or set another port in FOX_BRIDGE_PORT.`);
     rejectAll("Lost connection to the Fox Bridge hub, retrying");
     // Try to become the hub. A small random delay keeps copies from colliding.
     role = "starting";
     setTimeout(start, 500 + Math.random() * 1000);
   });
-  ws.on("error", () => {}); // "close" follows and handles it
+  // "close" follows and handles the rest. A refused connection is normal:
+  // the hub has just closed and the port is free again.
+  ws.on("error", (err) => { hubIsGone = err.code === "ECONNREFUSED"; });
 }
 
 // Send one command to Firefox, directly (hub) or through the hub (relay).
@@ -234,7 +253,7 @@ function call(method, params = {}) {
     hubSocket.send(JSON.stringify({ id, method, params }));
     return answer;
   }
-  return Promise.reject(new Error("Fox Bridge is starting up, try again in a few seconds."));
+  return Promise.reject(new Error(problem || "Fox Bridge is starting up, try again in a few seconds."));
 }
 
 start();
@@ -254,7 +273,7 @@ const INSTRUCTIONS = [
   "To save context, find a tab with tabs list and a query instead of listing all windows, and read page text in parts.",
 ].join(" ");
 
-const mcp = new McpServer({ name: "fox-bridge", version: "0.3.3" }, { instructions: INSTRUCTIONS });
+const mcp = new McpServer({ name: "fox-bridge", version: "0.3.4" }, { instructions: INSTRUCTIONS });
 
 const text = (value) => ({ content: [{ type: "text", text: String(value) }] });
 const fail = (err) => ({ content: [{ type: "text", text: `Error: ${err.message}` }], isError: true });
@@ -356,6 +375,10 @@ mcp.registerTool("screenshot", {
   const base64 = String(dataUrl).replace(/^data:image\/\w+;base64,/, "");
   return { content: [{ type: "image", data: base64, mimeType: "image/png" }] };
 }));
+
+// Claude closes stdin when it quits or crashes. Without this the open port
+// would keep the process running, and it would hold the port forever.
+process.stdin.on("end", () => process.exit(0));
 
 await mcp.connect(new StdioServerTransport());
 log("MCP server ready");

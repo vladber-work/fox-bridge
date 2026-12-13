@@ -8,6 +8,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import WebSocket from "ws";
 import fs from "node:fs";
+import http from "node:http";
 import { spawn } from "node:child_process";
 import net from "node:net";
 import os from "node:os";
@@ -175,4 +176,37 @@ test("copies that start together on first run share one key", async () => {
     for (const chat of pair) await waitForStatus(chat, /^Waiting/);
     assert.deepEqual(fs.readdirSync(home), ["token"]); // no temporary files left
   }
+});
+
+test("exits when Claude closes the connection", async () => {
+  const server = spawn(process.execPath, [serverFile], {
+    env: { ...process.env, FOX_BRIDGE_HOME: path.join(tempDir, "exit"), FOX_BRIDGE_PORT: await freePort() },
+    timeout: 5000, // a server that keeps running is stopped here and reports no exit code
+  });
+  server.stderr.once("data", () => server.stdin.end()); // the first log means it is running
+  const code = await new Promise((resolve) => server.on("close", resolve));
+  assert.equal(code, 0);
+});
+
+test("explains that another program uses the port", async () => {
+  const strangers = [
+    http.createServer((req, res) => res.end("hello")), // answers, but is not a WebSocket server
+    net.createServer(() => {}), // accepts connections and never answers
+  ];
+  for (const stranger of strangers) {
+    await new Promise((resolve) => stranger.listen(0, "127.0.0.1", resolve));
+    stranger.unref(); // a failed test must not keep the process running
+    const busyPort = String(stranger.address().port);
+    const chat = await startChat({ FOX_BRIDGE_HOME: path.join(tempDir, "busy"), FOX_BRIDGE_PORT: busyPort });
+    await waitForStatus(chat, new RegExp(`Port ${busyPort} is used by another program`));
+    // When the other program stops, the server takes the port without a restart.
+    stranger.close();
+    stranger.closeAllConnections?.();
+    await waitForStatus(chat, /^Waiting/);
+  }
+});
+
+test("explains that the other copy uses a different key", async () => {
+  const chat = await startChat({ FOX_BRIDGE_HOME: path.join(tempDir, "other-key"), FOX_BRIDGE_PORT: port });
+  await waitForStatus(chat, /uses a different key/);
 });

@@ -155,6 +155,18 @@ Page text, tab titles, URLs and screenshots that Claude asks for are sent to Cla
 * Some sites replace a field when it gets focus (Wikipedia search, for example). Find the element again after the first click.
 * The server must run on the same computer as Firefox. Claude on the web cannot use it.
 
+## Troubleshooting
+
+Ask Claude for the Fox Bridge status. It tells what is wrong:
+
+| Message | What to do |
+|---|---|
+| Waiting for Firefox | Open Firefox, click the Fox Bridge icon and check the status in the popup |
+| Port is used by another program | Close that program, or choose another port with `FOX_BRIDGE_PORT` |
+| Uses a different key | Use the same `FOX_BRIDGE_HOME` in every Claude app and restart them |
+
+If Claude says that the server failed to start, look for "key file is empty or damaged" in the server log. Delete the key file and restart Claude to get a new key.
+
 ## Development
 
 Run these in `server/`:
@@ -165,7 +177,7 @@ npm run lint    # check the extension with Mozilla's web-ext
 npm run build   # pack the extension into web-ext-artifacts/
 ```
 
-The tests check the key (including two copies that start at the same moment), the Origin check, the list of tools, the hub and relay, and what happens when the hub closes. They use a temporary folder and a free port, so they do not touch your real key.
+The tests check the key (including two copies that start at the same moment), the Origin check, the list of tools, the hub and relay, what happens when the hub closes, a busy port, and a clean exit. They use a temporary folder and a free port, so they do not touch your real key.
 
 GitHub Actions runs the tests on Linux and macOS and checks the extension on every push to `main` and on pull requests.
 
