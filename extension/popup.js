@@ -7,7 +7,7 @@ const LABELS = {
   "no-key": ["Paste the key below", "bad"],
   connecting: ["Waiting for the Fox Bridge program...", ""],
   connected: ["Connected", "connected"],
-  "bad-key": ["Wrong key", "bad"],
+  "bad-key": ["Wrong key, or another program uses this port", "bad"],
 };
 
 function showStatus(state) {

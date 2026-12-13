@@ -11,11 +11,11 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import WebSocket from "ws";
-import { callText, callTool, closeChats, freePort, startChat, waitForStatus } from "./test-helpers.mjs";
+import WebSocket, { WebSocketServer } from "ws";
+import { callText, callTool, closeChats, freePort, newNonce, sleep, startChat, waitForStatus } from "./test-helpers.mjs";
 
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "fox-bridge-firefox-"));
-let chat, firefox, site, host;
+let chat, firefox, site, host, token, port;
 
 // ---------- Test pages ----------
 
@@ -105,11 +105,12 @@ async function startFirefox(extensionDir) {
 
 before(async () => {
   host = await startSite();
-  const env = { FOX_BRIDGE_HOME: path.join(tempDir, "home"), FOX_BRIDGE_PORT: await freePort() };
+  port = await freePort();
+  const env = { FOX_BRIDGE_HOME: path.join(tempDir, "home"), FOX_BRIDGE_PORT: port };
   chat = await startChat(env);
   await waitForStatus(chat, /^Waiting/);
-  const token = fs.readFileSync(path.join(env.FOX_BRIDGE_HOME, "token"), "utf8").trim();
-  await startFirefox(copyExtension(token, Number(env.FOX_BRIDGE_PORT)));
+  token = fs.readFileSync(path.join(env.FOX_BRIDGE_HOME, "token"), "utf8").trim();
+  await startFirefox(copyExtension(token, Number(port)));
   await waitForStatus(chat, /^Connected/, 100);
 });
 
@@ -233,4 +234,28 @@ test("does not wait for pages that load at once", async () => {
   }
   await use("navigate", { url: `http://${host}/#part` }); // same page, nothing to load
   assert.ok(Date.now() - started < 10000, `took ${Date.now() - started} ms`);
+});
+
+// Keep this test last: it stops the server.
+test("the extension does not obey or trust a stranger on the port", { timeout: 15000 }, async (t) => {
+  await chat.close();
+  const stranger = new WebSocketServer({ host: "127.0.0.1", port: Number(port) });
+  t.after(() => {
+    for (const ws of stranger.clients) ws.terminate();
+    stranger.close();
+  });
+  const received = [];
+  const ws = await new Promise((resolve) => stranger.on("connection", resolve)); // the extension reconnects
+  ws.on("message", (raw) => received.push(String(raw)));
+  const closed = new Promise((resolve) => ws.on("close", resolve));
+
+  ws.send(JSON.stringify({ type: "welcome" }));
+  ws.send(JSON.stringify({ id: 1, method: "tabs_list", params: {} }));
+  await sleep(1000);
+  assert.equal(received.length, 1, `the extension answered: ${received[1]}`);
+  assert.ok(!received[0].includes(token), "the key was sent");
+
+  ws.send(JSON.stringify({ type: "challenge", nonce: newNonce(), proof: "0".repeat(64) }));
+  await closed; // a wrong proof ends the connection
+  assert.equal(received.length, 1);
 });

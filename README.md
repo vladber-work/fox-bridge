@@ -17,7 +17,7 @@ Claude  <-- MCP over stdin/stdout -->  server/index.js  <-- WebSocket on 127.0.0
 ```
 
 1. Claude starts the server and gets its tools.
-2. The extension connects to the server and proves it knows the secret key.
+2. The extension connects to the server, and they prove to each other that they know the secret key.
 3. Claude calls a tool, the server passes the command to the extension, and the extension runs it in a tab.
 
 Every Claude chat starts its own copy of the server, but only one program can own the port. The first copy becomes the **hub**: it owns the port and the connection to Firefox. Other copies become **relays** that send their commands through the hub. When the hub closes, a relay takes its place.
@@ -65,6 +65,8 @@ Tool descriptions and answers are short on purpose, so they take little room in 
 **Why element refs?** `read` gives each element a short name such as `ref_12`, and `act` uses that name. This is more reliable than screen coordinates, which change when the page scrolls. Coordinates still work for things without a ref, such as a canvas.
 
 **Why does the server stop when the key file is damaged?** An empty key would match an empty answer and let anyone in. It is safer to stop than to run without protection.
+
+**Why a handshake instead of sending the key?** Any program can open the port before the real server does. If the extension sent its key, that program could steal it or send commands. So each side sends a random number, and the other side answers with an HMAC of it. The HMAC can only be made with the key but does not reveal it. The extension runs no commands until the server has proved itself.
 
 **Why Manifest V2?** The extension must keep a WebSocket open all the time. Firefox supports persistent background pages only in Manifest V2. In Manifest V3 it [unloads idle background scripts](https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/Background_scripts), and the documentation does not promise that an open WebSocket prevents this.
 
@@ -117,6 +119,10 @@ On macOS the server writes the key to Firefox's managed storage folder, and the 
 
 On other systems, copy the key from `~/.fox-bridge/token`, paste it into the popup and click Save.
 
+### Updating
+
+Server 0.4.0 and extension 0.3.0 changed how they connect, so update both together and restart every Claude app.
+
 ### Try it
 
 Ask Claude: "List my Firefox tabs" or "Read the page I have open in Firefox".
@@ -148,7 +154,7 @@ Fox Bridge gives an AI access to a browser where you are signed in. Please read 
 **What protects you**
 
 * **Local only.** The server listens on `127.0.0.1`, so other computers cannot connect to it.
-* **Secret key.** Every connection must send a random 48 character key. The server creates it on first run in a file that only your user can read. The key is never stored in this repository. If the key file is empty or damaged, the server refuses to start.
+* **Secret key.** Both sides of every connection must prove that they know a random 48 character key. The key itself is never sent. The server creates it on first run in a file that only your user can read. The key is never stored in this repository. If the key file is empty or damaged, the server refuses to start.
 * **Origin check.** Browsers add an Origin header to WebSocket requests. The server rejects regular web pages, even if they know the key.
 * **No typing into password fields.** The extension refuses to do it.
 * **Off switch.** Uncheck "Allow connection" in the popup and click Save to disconnect.
@@ -166,7 +172,7 @@ Page text, tab titles, URLs and screenshots that Claude asks for are sent to Cla
 **Risks to know about**
 
 * **Prompt injection.** A web page can contain text that tries to give Claude orders. Review actions before you approve them, and be careful on sites with email, money or private data.
-* **Programs on your computer.** A program that runs as your user can read the key file. The key does not protect you from malware. Also, a program that takes the port before the server starts can receive the key, because the key is sent when connecting.
+* **Programs on your computer.** A program that runs as your user can read the key file. The key does not protect you from malware. A program that cannot read the key file, for example one started by another user, can still take the port first. It cannot get the key or send commands, but it can stop Fox Bridge from connecting.
 
 ## Limits and known issues
 
@@ -185,7 +191,8 @@ Ask Claude for the Fox Bridge status. It tells what is wrong:
 |---|---|
 | Waiting for Firefox | Open Firefox, click the Fox Bridge icon and check the status in the popup |
 | Port is used by another program | Close that program, or choose another port with `FOX_BRIDGE_PORT` |
-| Uses a different key | Use the same `FOX_BRIDGE_HOME` in every Claude app and restart them |
+| Uses a different key or an older version | Restart all Claude apps and use the same `FOX_BRIDGE_HOME` in each |
+| Extension is too old | Install extension 0.3.0 or newer |
 
 If Claude says that the server failed to start, look for "key file is empty or damaged" in the server log. Delete the key file and restart Claude to get a new key.
 
@@ -200,7 +207,7 @@ npm run lint           # check the extension with Mozilla's web-ext
 npm run build          # pack the extension into web-ext-artifacts/
 ```
 
-The server tests check the key (including two copies that start at the same moment), the Origin check, the list of tools, the hub and relay, what happens when the hub closes, a busy port, and a clean exit. They use a temporary folder and a free port, so they do not touch your real key.
+The server tests check the handshake, the key (including two copies that start at the same moment), the Origin check, the list of tools, the hub and relay, what happens when the hub closes, a busy port, and a clean exit. They use a temporary folder and a free port, so they do not touch your real key.
 
 The Firefox tests start Firefox with a new empty profile and a temporary copy of the extension. The real server, the real extension and a local web page work together. Only Claude is replaced by a test client. If Firefox is not in the usual place, set its path in the `FIREFOX` variable.
 

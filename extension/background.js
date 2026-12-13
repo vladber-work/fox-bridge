@@ -51,9 +51,20 @@ function disconnect() {
   }
 }
 
+// The server and the extension prove to each other that they know the key.
+// The key itself is never sent. The steps are described in server/index.js.
+const toHex = (bytes) => [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+
+async function makeProof(key, side, clientNonce, serverNonce) {
+  const encode = (s) => new TextEncoder().encode(s);
+  const hmacKey = await crypto.subtle.importKey("raw", encode(key), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const signature = await crypto.subtle.sign("HMAC", hmacKey, encode(`${side}:${clientNonce}:${serverNonce}`));
+  return toHex(new Uint8Array(signature));
+}
+
 async function connect() {
   disconnect();
-  const { enabled, token, port, managed } = await getSettings();
+  const { enabled, token, port } = await getSettings();
   if (!enabled) return setState("off");
   if (!token) return setState("no-key");
 
@@ -61,11 +72,25 @@ async function connect() {
   const socket = new WebSocket(`ws://127.0.0.1:${port}`);
   ws = socket;
 
-  socket.onopen = () => socket.send(JSON.stringify({ type: "hello", token }));
+  const nonce = toHex(crypto.getRandomValues(new Uint8Array(16)));
+  let trusted = false; // becomes true when the server proves that it knows the key
+
+  socket.onopen = () => socket.send(JSON.stringify({ type: "hello", nonce }));
 
   socket.onmessage = async (event) => {
     let msg;
     try { msg = JSON.parse(event.data); } catch { return; }
+    if (!trusted) {
+      // Ignore everything else: a stranger on the port must not run commands.
+      if (msg.type !== "challenge") return;
+      if (msg.proof !== await makeProof(token, "server", nonce, msg.nonce)) {
+        socket.close(4003, "wrong proof");
+        return;
+      }
+      trusted = true;
+      socket.send(JSON.stringify({ type: "proof", proof: await makeProof(token, "client", nonce, msg.nonce) }));
+      return;
+    }
     if (msg.type === "welcome") return setState("connected");
     if (msg.id === undefined) return;
     try {
@@ -79,11 +104,11 @@ async function connect() {
   socket.onclose = (event) => {
     if (ws !== socket) return;
     ws = null;
-    // 4003 = wrong key. A hand-pasted key won't fix itself, so wait for a new one.
-    // A managed key may be rewritten by the server, so check again later.
+    // 4003 = one side has another key. The key may be rewritten, or another
+    // program may leave the port, so check again later.
     if (event.code === 4003) {
       setState("bad-key");
-      if (managed) retryTimer = setTimeout(connect, RETRY_MS * 10);
+      retryTimer = setTimeout(connect, RETRY_MS * 10);
       return;
     }
     setState("connecting");

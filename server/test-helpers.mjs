@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import crypto from "node:crypto";
 import net from "node:net";
 import { fileURLToPath } from "node:url";
 
@@ -30,6 +31,11 @@ export async function startChat(env) {
 }
 
 export const closeChats = () => Promise.all(chats.map((chat) => chat.close()));
+
+// The handshake is written here again on purpose, so a mistake in the server is noticed.
+export const newNonce = () => crypto.randomBytes(16).toString("hex");
+export const makeProof = (key, side, clientNonce, serverNonce) =>
+  crypto.createHmac("sha256", key).update(`${side}:${clientNonce}:${serverNonce}`).digest("hex");
 
 export const callTool = (client, name, args = {}) => client.callTool({ name, arguments: args });
 export const callText = async (...args) => (await callTool(...args)).content[0].text;

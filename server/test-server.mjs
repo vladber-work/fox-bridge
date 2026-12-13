@@ -4,24 +4,34 @@
 // Run: cd server && npm test
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
-import WebSocket from "ws";
+import WebSocket, { WebSocketServer } from "ws";
 import fs from "node:fs";
 import http from "node:http";
 import { spawn } from "node:child_process";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { callText, callTool, closeChats, freePort, serverFile, startChat, waitForStatus } from "./test-helpers.mjs";
+import { callText, callTool, closeChats, freePort, makeProof, newNonce, serverFile, startChat, waitForStatus } from "./test-helpers.mjs";
 
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "fox-bridge-test-"));
 let port, token, chatA, chatB;
 
-// Connects and says hello. Returns the outcome and the open socket.
-function connect(origin, key) {
+// Connects and goes through the handshake. Returns the outcome and the open socket.
+// "answer" can replace the normal proof, to act like an attacker.
+function connect(origin, key, answer, nonce = newNonce()) {
   return new Promise((resolve) => {
     const ws = new WebSocket(`ws://127.0.0.1:${port}`, origin ? { origin } : {});
-    ws.on("open", () => ws.send(JSON.stringify({ type: "hello", token: key })));
-    ws.once("message", (raw) => resolve({ outcome: JSON.parse(raw).type, ws }));
+    ws.on("open", () => ws.send(JSON.stringify({ type: "hello", nonce })));
+    const onMessage = (raw) => {
+      const msg = JSON.parse(raw);
+      if (msg.type === "challenge") {
+        const proof = answer ? answer(msg) : makeProof(key, "client", nonce, msg.nonce);
+        return ws.send(JSON.stringify({ type: "proof", proof }));
+      }
+      ws.off("message", onMessage);
+      resolve({ outcome: msg.type, ws });
+    };
+    ws.on("message", onMessage);
     ws.on("close", (code) => resolve({ outcome: code }));
     ws.on("error", (err) => resolve({ outcome: err.message }));
   });
@@ -172,4 +182,66 @@ test("explains that another program uses the port", async () => {
 test("explains that the other copy uses a different key", async () => {
   const chat = await startChat({ FOX_BRIDGE_HOME: path.join(tempDir, "other-key"), FOX_BRIDGE_PORT: port });
   await waitForStatus(chat, /uses a different key/);
+});
+
+test("the server proves that it knows the key", async () => {
+  const ws = new WebSocket(`ws://127.0.0.1:${port}`);
+  const nonce = newNonce();
+  ws.on("open", () => ws.send(JSON.stringify({ type: "hello", nonce })));
+  const challenge = await new Promise((resolve) => ws.once("message", (raw) => resolve(JSON.parse(raw))));
+  assert.equal(challenge.proof, makeProof(token, "server", nonce, challenge.nonce));
+  ws.close();
+});
+
+test("rejects a proof that was copied from another message", async () => {
+  // Sent back: the server's own proof, returned to the server.
+  assert.equal((await connect("moz-extension://test", token, (msg) => msg.proof)).outcome, 4003);
+  // Replayed: a proof that was accepted before, sent again with the same nonce.
+  const nonce = newNonce();
+  let oldProof;
+  const first = await connect(undefined, token, (msg) => (oldProof = makeProof(token, "client", nonce, msg.nonce)), nonce);
+  assert.equal(first.outcome, "welcome");
+  first.ws.close();
+  assert.equal((await connect(undefined, token, () => oldProof, nonce)).outcome, 4003);
+});
+
+test("rejects commands sent before the handshake", async () => {
+  const ws = new WebSocket(`ws://127.0.0.1:${port}`);
+  ws.on("open", () => ws.send(JSON.stringify({ id: 1, method: "__status" })));
+  assert.equal(await new Promise((resolve) => ws.on("close", resolve)), 4003);
+});
+
+test("does not give the key or commands to a stranger on the port", async (t) => {
+  // Each stranger greets in its own way, but none of them knows the key.
+  const greetings = [{ type: "welcome" }, { type: "challenge", nonce: newNonce(), proof: "0".repeat(64) }];
+  for (const [i, greeting] of greetings.entries()) {
+    const stranger = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    t.after(() => {
+      for (const ws of stranger.clients) ws.terminate();
+      stranger.close();
+    });
+    await new Promise((resolve) => stranger.on("listening", resolve));
+    const received = [];
+    stranger.on("connection", (ws) => ws.on("message", (raw) => {
+      received.push(String(raw));
+      ws.send(JSON.stringify(greeting));
+    }));
+    const home = path.join(tempDir, `stranger-${i}`);
+    const chat = await startChat({ FOX_BRIDGE_HOME: home, FOX_BRIDGE_PORT: String(stranger.address().port) });
+    await waitForStatus(chat, /another program|different key/);
+    const key = fs.readFileSync(path.join(home, "token"), "utf8").trim();
+    for (const raw of received) {
+      assert.ok(!raw.includes(key), "the key was sent");
+      assert.deepEqual(Object.keys(JSON.parse(raw)), ["type", "nonce"]);
+    }
+    await chat.close();
+  }
+});
+
+test("tells that an old extension must be updated", async () => {
+  // Extensions before 0.3.0 sent the key itself.
+  const ws = new WebSocket(`ws://127.0.0.1:${port}`, { origin: "moz-extension://test" });
+  ws.on("open", () => ws.send(JSON.stringify({ type: "hello", token })));
+  assert.equal(await new Promise((resolve) => ws.on("close", resolve)), 4003);
+  assert.match(await callText(chatB, "status"), /extension is too old/);
 });
