@@ -9,6 +9,7 @@ const LOAD_TIMEOUT_MS = 20000;
 let ws = null;
 let state = "off"; // off | no-key | connecting | connected | bad-key
 let retryTimer = null;
+let blockedSites = []; // loaded in connect(), so always before the first command
 
 // ---------- Settings and connection ----------
 
@@ -23,7 +24,7 @@ async function getManaged() {
 }
 
 async function getSettings() {
-  const s = await browser.storage.local.get({ enabled: true, token: "", port: DEFAULT_PORT });
+  const s = await browser.storage.local.get({ enabled: true, token: "", port: DEFAULT_PORT, blockedSites: [] });
   const managed = await getManaged();
   if (managed.token) {
     s.token = managed.token;
@@ -51,9 +52,21 @@ function disconnect() {
   }
 }
 
+// The server and the extension prove to each other that they know the key.
+// The key itself is never sent. The steps are described in server/index.js.
+const toHex = (bytes) => [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+
+async function makeProof(key, side, clientNonce, serverNonce) {
+  const encode = (s) => new TextEncoder().encode(s);
+  const hmacKey = await crypto.subtle.importKey("raw", encode(key), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const signature = await crypto.subtle.sign("HMAC", hmacKey, encode(`${side}:${clientNonce}:${serverNonce}`));
+  return toHex(new Uint8Array(signature));
+}
+
 async function connect() {
   disconnect();
-  const { enabled, token, port, managed } = await getSettings();
+  const { enabled, token, port, blockedSites: sites } = await getSettings();
+  blockedSites = sites;
   if (!enabled) return setState("off");
   if (!token) return setState("no-key");
 
@@ -61,11 +74,25 @@ async function connect() {
   const socket = new WebSocket(`ws://127.0.0.1:${port}`);
   ws = socket;
 
-  socket.onopen = () => socket.send(JSON.stringify({ type: "hello", token }));
+  const nonce = toHex(crypto.getRandomValues(new Uint8Array(16)));
+  let trusted = false; // becomes true when the server proves that it knows the key
+
+  socket.onopen = () => socket.send(JSON.stringify({ type: "hello", nonce }));
 
   socket.onmessage = async (event) => {
     let msg;
     try { msg = JSON.parse(event.data); } catch { return; }
+    if (!trusted) {
+      // Ignore everything else: a stranger on the port must not run commands.
+      if (msg.type !== "challenge") return;
+      if (msg.proof !== await makeProof(token, "server", nonce, msg.nonce)) {
+        socket.close(4003, "wrong proof");
+        return;
+      }
+      trusted = true;
+      socket.send(JSON.stringify({ type: "proof", proof: await makeProof(token, "client", nonce, msg.nonce) }));
+      return;
+    }
     if (msg.type === "welcome") return setState("connected");
     if (msg.id === undefined) return;
     try {
@@ -79,11 +106,11 @@ async function connect() {
   socket.onclose = (event) => {
     if (ws !== socket) return;
     ws = null;
-    // 4003 = wrong key. A hand-pasted key won't fix itself, so wait for a new one.
-    // A managed key may be rewritten by the server, so check again later.
+    // 4003 = one side has another key. The key may be rewritten, or another
+    // program may leave the port, so check again later.
     if (event.code === 4003) {
       setState("bad-key");
-      if (managed) retryTimer = setTimeout(connect, RETRY_MS * 10);
+      retryTimer = setTimeout(connect, RETRY_MS * 10);
       return;
     }
     setState("connecting");
@@ -100,12 +127,28 @@ browser.runtime.onMessage.addListener((msg) => {
 
 connect();
 
+// ---------- Blocked sites ----------
+
+// A blocked site covers its subdomains: "bank.com" also blocks "my.bank.com".
+function isBlocked(url) {
+  let host;
+  try { host = new URL(url).hostname.replace(/\.$/, ""); } catch { return false; } // "bank.com." is the same site
+  return blockedSites.some((site) => host === site || host.endsWith("." + site));
+}
+
+function checkAllowed(url) {
+  if (isBlocked(url)) throw new Error("The user blocked this site in Fox Bridge. Do not try to open or read it in another way. Use a new tab for other sites.");
+}
+
 // ---------- Commands ----------
 
+// Every command on a tab gets it from here, so blocked sites are checked in one place.
 async function resolveTab(tabId) {
-  if (tabId !== undefined) return browser.tabs.get(tabId);
-  const [tab] = await browser.tabs.query({ active: true, lastFocusedWindow: true });
+  const [tab] = tabId !== undefined
+    ? [await browser.tabs.get(tabId)]
+    : await browser.tabs.query({ active: true, lastFocusedWindow: true });
   if (!tab) throw new Error("No active tab");
+  checkAllowed(tab.url);
   return tab;
 }
 
@@ -130,7 +173,17 @@ function normalizeUrl(url) {
   return "https://" + url;
 }
 
-const tabInfo = (t) => ({ id: t.id, title: t.title, url: t.url, active: t.active, windowId: t.windowId });
+// Titles and addresses can be private too ("Inbox (3)"), so hide them for blocked sites.
+function tabInfo(t) {
+  const blocked = isBlocked(t.url);
+  return {
+    id: t.id,
+    title: blocked ? "(blocked site)" : t.title,
+    url: blocked ? "" : t.url,
+    active: t.active,
+    windowId: t.windowId,
+  };
+}
 
 // Runs a command inside the page through content.js.
 async function inPage(tabId, method, params) {
@@ -140,7 +193,7 @@ async function inPage(tabId, method, params) {
   } catch (err) {
     throw new Error(`Firefox does not allow extensions on this page (${tab.url}). ${err.message}`);
   }
-  const reply = await browser.tabs.sendMessage(tab.id, { foxBridge: true, method, params });
+  const reply = await browser.tabs.sendMessage(tab.id, { foxBridge: true, method, params, host: new URL(tab.url).host });
   if (reply && reply.error) throw new Error(reply.error);
   if (ACTIONS.has(method)) await settle(tab.id);
   return reply && reply.result;
@@ -160,28 +213,31 @@ async function settle(tabId) {
 async function runCommand(method, p) {
   switch (method) {
     case "tabs_list": {
-      let tabs = await browser.tabs.query(p.current_window ? { lastFocusedWindow: true } : {});
+      let tabs = (await browser.tabs.query(p.current_window ? { lastFocusedWindow: true } : {})).map(tabInfo);
       if (p.query) {
         const q = p.query.toLowerCase();
         tabs = tabs.filter((t) => `${t.title} ${t.url}`.toLowerCase().includes(q));
       }
-      return tabs.map(tabInfo);
+      return tabs;
     }
     case "tab_new": {
-      const tab = await browser.tabs.create({ url: p.url ? normalizeUrl(p.url) : undefined, active: !!p.active });
+      const url = p.url ? normalizeUrl(p.url) : undefined;
+      if (url) checkAllowed(url);
+      const tab = await browser.tabs.create({ url, active: !!p.active });
       if (p.url) await waitForLoad(tab.id);
       return tabInfo(await browser.tabs.get(tab.id));
     }
     case "tab_close":
-      await browser.tabs.remove(p.tabId);
+      await browser.tabs.remove((await resolveTab(p.tabId)).id);
       return "closed";
     case "tab_activate": {
-      const tab = await browser.tabs.update(p.tabId, { active: true });
+      const tab = await browser.tabs.update((await resolveTab(p.tabId)).id, { active: true });
       await browser.windows.update(tab.windowId, { focused: true });
       return tabInfo(tab);
     }
     case "navigate": {
       const tab = await resolveTab(p.tabId);
+      checkAllowed(normalizeUrl(p.url));
       const loaded = waitForLoad(tab.id);
       if (p.url === "back") await browser.tabs.goBack(tab.id);
       else if (p.url === "forward") await browser.tabs.goForward(tab.id);
@@ -196,7 +252,10 @@ async function runCommand(method, p) {
         await new Promise((r) => setTimeout(r, 300)); // let the tab paint
       }
       // scale 1 = one image pixel per CSS pixel, so x/y from the image work in click.
-      return browser.tabs.captureVisibleTab(tab.windowId, { format: "png", scale: 1 });
+      const image = await browser.tabs.captureVisibleTab(tab.windowId, { format: "png", scale: 1 });
+      // Firefox captures the tab in front. Drop the image if the user switched tabs meanwhile.
+      if (!(await resolveTab(tab.id)).active) throw new Error("The user switched to another tab. Try again.");
+      return image;
     }
     case "get_page_text":
     case "read_page":

@@ -268,6 +268,8 @@ if (!window.__foxBridge) {
   browser.runtime.onMessage.addListener((msg) => {
     if (!msg || !msg.foxBridge) return;
     try {
+      // The background script checked this host. The page may have changed since then.
+      if (msg.host !== location.host) throw new Error("The page has changed. Try again.");
       return Promise.resolve({ result: handlers[msg.method](msg.params || {}) });
     } catch (err) {
       return Promise.resolve({ error: String(err.message || err) });

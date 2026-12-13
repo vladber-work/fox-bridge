@@ -85,6 +85,21 @@ function safeEqual(a, b) {
   return ab.length === bb.length && crypto.timingSafeEqual(ab, bb);
 }
 
+// ---------- Handshake ----------
+// Both sides prove that they know the key, and the key itself is never sent:
+//   client -> hub: hello, random nonce A
+//   hub -> client: challenge, random nonce B, HMAC(key, "server:A:B")
+//   client -> hub: proof, HMAC(key, "client:A:B")
+//   hub -> client: welcome
+// New nonces make every proof useless for another connection. The words
+// "server" and "client" stop anyone from sending a proof back to its author.
+
+const newNonce = () => crypto.randomBytes(16).toString("hex");
+const isNonce = (value) => typeof value === "string" && /^[0-9a-f]{32}$/.test(value);
+const makeProof = (side, clientNonce, serverNonce) =>
+  crypto.createHmac("sha256", TOKEN).update(`${side}:${clientNonce}:${serverNonce}`).digest("hex");
+const isProof = (value, ...args) => safeEqual(String(value || ""), makeProof(...args));
+
 // ---------- Waiting for answers ----------
 
 let nextId = 1;
@@ -121,6 +136,7 @@ function rejectAll(reason) {
 
 let role = "starting"; // starting | hub | relay
 let extension = null; // hub only: the authorized extension socket
+let oldExtension = false; // hub only: an extension without the handshake tried to connect
 let hubSocket = null; // relay only: the socket to the hub
 let problem = null; // why this copy cannot connect, or null
 
@@ -132,6 +148,9 @@ function setProblem(next) {
 
 const NOT_CONNECTED =
   "Firefox is not connected. Open Firefox, click the Fox Bridge icon and check that it says Connected.";
+
+const OLD_EXTENSION =
+  "The Fox Bridge extension is too old for this server. Install version 0.3.0 or newer in Firefox.";
 
 function start() {
   const wss = new WebSocketServer({
@@ -157,20 +176,31 @@ function start() {
 function onHubConnection(ws, req) {
   const fromExtension = req.headers.origin !== undefined;
   let authorized = false;
-  const authTimer = setTimeout(() => ws.close(4001, "no hello"), 5000);
+  let clientNonce = null;
+  let serverNonce = null;
+  const authTimer = setTimeout(() => ws.close(4001, "no handshake"), 5000);
 
   ws.on("message", async (raw) => {
     let msg;
     try { msg = JSON.parse(raw.toString()); } catch { return; }
 
     if (!authorized) {
-      clearTimeout(authTimer);
-      if (msg.type !== "hello" || !safeEqual(String(msg.token || ""), TOKEN)) {
-        ws.close(4003, "bad token");
+      if (msg.type === "hello" && !clientNonce && isNonce(msg.nonce)) {
+        clientNonce = msg.nonce;
+        serverNonce = newNonce();
+        const proof = makeProof("server", clientNonce, serverNonce);
+        ws.send(JSON.stringify({ type: "challenge", nonce: serverNonce, proof }));
         return;
       }
+      if (msg.type !== "proof" || !clientNonce || !isProof(msg.proof, "client", clientNonce, serverNonce)) {
+        if (fromExtension && msg.type === "hello" && msg.token) oldExtension = true;
+        ws.close(4003, "bad handshake");
+        return;
+      }
+      clearTimeout(authTimer);
       authorized = true;
       if (fromExtension) {
+        oldExtension = false;
         if (extension) extension.close(4000, "replaced by a new connection");
         extension = ws;
         log("extension connected");
@@ -201,6 +231,7 @@ function onHubConnection(ws, req) {
 }
 
 function hubCall(method, params = {}) {
+  if (!extension && oldExtension) return Promise.reject(new Error(OLD_EXTENSION));
   if (method === "__status") return Promise.resolve(Boolean(extension));
   if (!extension) return Promise.reject(new Error(NOT_CONNECTED));
   const id = nextId++;
@@ -213,13 +244,27 @@ function hubCall(method, params = {}) {
 function becomeRelay() {
   role = "relay";
   const ws = new WebSocket(`ws://127.0.0.1:${PORT}`);
+  const nonce = newNonce();
+  let trusted = false; // becomes true when the other side proves that it knows the key
+  let wrongProof = false;
   let hubIsGone = false;
   // Another program may accept the connection and never answer.
   const welcomeTimer = setTimeout(() => ws.terminate(), HUB_TIMEOUT_MS);
-  ws.on("open", () => ws.send(JSON.stringify({ type: "hello", token: TOKEN, role: "relay" })));
+  ws.on("open", () => ws.send(JSON.stringify({ type: "hello", nonce })));
   ws.on("message", (raw) => {
     let msg;
     try { msg = JSON.parse(raw.toString()); } catch { return; }
+    if (!trusted) {
+      if (msg.type !== "challenge") return;
+      if (!isNonce(msg.nonce) || !isProof(msg.proof, "server", nonce, msg.nonce)) {
+        wrongProof = true;
+        ws.close();
+        return;
+      }
+      trusted = true;
+      ws.send(JSON.stringify({ type: "proof", proof: makeProof("client", nonce, msg.nonce) }));
+      return;
+    }
     if (msg.type === "welcome") {
       clearTimeout(welcomeTimer);
       hubSocket = ws;
@@ -232,7 +277,7 @@ function becomeRelay() {
   ws.on("close", (code) => {
     clearTimeout(welcomeTimer);
     if (hubSocket === ws) hubSocket = null;
-    else if (code === 4003) setProblem(`The Fox Bridge copy on port ${PORT} uses a different key. Use the same FOX_BRIDGE_HOME everywhere and restart Claude.`);
+    else if (wrongProof || code === 4003) setProblem(`The Fox Bridge copy on port ${PORT} uses a different key or an older version. Restart all Claude apps and use the same FOX_BRIDGE_HOME everywhere.`);
     else if (!hubIsGone) setProblem(`Port ${PORT} is used by another program. Close it, or set another port in FOX_BRIDGE_PORT.`);
     rejectAll("Lost connection to the Fox Bridge hub, retrying");
     // Try to become the hub. A small random delay keeps copies from colliding.
@@ -273,7 +318,7 @@ const INSTRUCTIONS = [
   "To save context, find a tab with tabs list and a query instead of listing all windows, and read page text in parts.",
 ].join(" ");
 
-const mcp = new McpServer({ name: "fox-bridge", version: "0.3.4" }, { instructions: INSTRUCTIONS });
+const mcp = new McpServer({ name: "fox-bridge", version: "0.4.0" }, { instructions: INSTRUCTIONS });
 
 const text = (value) => ({ content: [{ type: "text", text: String(value) }] });
 const fail = (err) => ({ content: [{ type: "text", text: `Error: ${err.message}` }], isError: true });
@@ -290,9 +335,13 @@ const tabLine = (t) => `${t.id}${t.active ? " *" : ""} | ${t.title} | ${shortUrl
 
 const tabId = z.number().int().optional().describe("Tab id. Default: active tab.");
 
+// Hints for MCP clients. Tools without a hint count as able to change things.
+const READ_ONLY = { readOnlyHint: true };
+
 mcp.registerTool("status", {
   description: "Is Firefox connected?",
   inputSchema: {},
+  annotations: READ_ONLY,
 }, run(async () => {
   const connected = await call("__status");
   return text(connected ? "Connected." : `Waiting for Firefox on port ${PORT}.`);
@@ -331,6 +380,7 @@ mcp.registerTool("read", {
     offset: z.number().int().optional().describe("For text: start from this character."),
     tabId,
   },
+  annotations: READ_ONLY,
 }, run(async ({ mode, query, offset = 0, tabId }) => {
   if (mode === "find") {
     if (!query) throw new Error("query is needed for find");
@@ -370,6 +420,7 @@ mcp.registerTool("act", {
 mcp.registerTool("screenshot", {
   description: "Screenshot of the visible part of a tab (brings it to the front). Pixels match click x,y.",
   inputSchema: { tabId },
+  annotations: { readOnlyHint: false, destructiveHint: false }, // it may switch tabs
 }, run(async (args) => {
   const dataUrl = await call("screenshot", args);
   const base64 = String(dataUrl).replace(/^data:image\/\w+;base64,/, "");

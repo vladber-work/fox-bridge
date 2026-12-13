@@ -11,11 +11,14 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import WebSocket from "ws";
-import { callText, callTool, closeChats, freePort, startChat, waitForStatus } from "./test-helpers.mjs";
+import WebSocket, { WebSocketServer } from "ws";
+import { callText, callTool, closeChats, freePort, newNonce, sleep, startChat, waitForStatus } from "./test-helpers.mjs";
 
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "fox-bridge-firefox-"));
-let chat, firefox, site, host;
+// Firefox gives every extension a random address. A fixed one lets the tests open the popup.
+const TEST_ID = "fox-bridge-test@example.com";
+const TEST_UUID = "11111111-2222-4333-8444-555555555555";
+let chat, firefox, site, host, token, port;
 
 // ---------- Test pages ----------
 
@@ -44,7 +47,9 @@ const PAGES = {
 
 function startSite() {
   site = http.createServer((req, res) => {
-    const page = PAGES[req.url.split("?")[0]];
+    const [name, query] = req.url.split("?");
+    if (name === "/redirect") return res.writeHead(302, { location: decodeURIComponent(query) }).end();
+    const page = PAGES[name];
     res.writeHead(page ? 200 : 404, { "content-type": "text/html; charset=utf-8" });
     res.end(`<!doctype html>${page || "not found"}`);
   });
@@ -58,11 +63,18 @@ function copyExtension(token, port) {
   fs.cpSync(fileURLToPath(new URL("../extension", import.meta.url)), dir, { recursive: true });
   const manifestFile = path.join(dir, "manifest.json");
   const manifest = JSON.parse(fs.readFileSync(manifestFile, "utf8"));
-  manifest.browser_specific_settings.gecko.id = "fox-bridge-test@example.com";
+  manifest.browser_specific_settings.gecko.id = TEST_ID;
   manifest.background.scripts.push("test-settings.js");
   fs.writeFileSync(manifestFile, JSON.stringify(manifest));
   // Does what a user does in the popup: saves the key and the port.
   fs.writeFileSync(path.join(dir, "test-settings.js"), `browser.storage.local.set(${JSON.stringify({ token, port })});`);
+  // Acts like a user in the real popup: types the text after # into the list and clicks Save.
+  fs.appendFileSync(path.join(dir, "popup.html"), '<script src="test-popup.js"></script>');
+  fs.writeFileSync(path.join(dir, "test-popup.js"), `setTimeout(() => {
+    $("blocked").value = decodeURIComponent(location.hash.slice(1));
+    $("save").click();
+    setTimeout(() => { document.title = "Popup: " + $("status").textContent + " / " + $("blocked").value; }, 300);
+  }, 300);`); // the popup needs a moment to load its settings
   return dir;
 }
 
@@ -71,8 +83,12 @@ function copyExtension(token, port) {
 async function startFirefox(extensionDir) {
   const profile = path.join(tempDir, "profile");
   fs.mkdirSync(profile);
-  // Lets the test page close its own tab.
-  fs.writeFileSync(path.join(profile, "user.js"), 'user_pref("dom.allow_scripts_to_close_windows", true);\n');
+  const prefs = {
+    "dom.allow_scripts_to_close_windows": true, // for the page that closes its own tab
+    "extensions.webextensions.uuids": JSON.stringify({ [TEST_ID]: TEST_UUID }),
+  };
+  const lines = Object.entries(prefs).map(([name, value]) => `user_pref("${name}", ${JSON.stringify(value)});\n`);
+  fs.writeFileSync(path.join(profile, "user.js"), lines.join(""));
   const macPath = "/Applications/Firefox.app/Contents/MacOS/firefox";
   const binary = process.env.FIREFOX || (process.platform === "darwin" ? macPath : "firefox");
   firefox = spawn(binary, ["--headless", "--no-remote", "--profile", profile, "--remote-debugging-port", "0"]);
@@ -88,28 +104,33 @@ async function startFirefox(extensionDir) {
     firefox.on("close", () => reject(new Error(`Firefox stopped:\n${output}`)));
   });
 
-  const bidi = new WebSocket(`${address}/session`);
-  await new Promise((resolve, reject) => bidi.on("open", resolve).on("error", reject));
-  const send = (id, method, params) => new Promise((resolve, reject) => {
-    bidi.on("message", (raw) => {
+  const socket = new WebSocket(`${address}/session`);
+  await new Promise((resolve, reject) => socket.on("open", resolve).on("error", reject));
+  let nextId = 1;
+  const bidi = (method, params) => new Promise((resolve, reject) => {
+    const id = nextId++;
+    const onMessage = (raw) => {
       const reply = JSON.parse(raw);
       if (reply.id !== id) return;
+      socket.off("message", onMessage);
       if (reply.type === "success") resolve(reply.result);
       else reject(new Error(`${method}: ${reply.message}`));
-    });
-    bidi.send(JSON.stringify({ id, method, params }));
+    };
+    socket.on("message", onMessage);
+    socket.send(JSON.stringify({ id, method, params }));
   });
-  await send(1, "session.new", { capabilities: {} });
-  await send(2, "webExtension.install", { extensionData: { type: "path", path: extensionDir } });
+  await bidi("session.new", { capabilities: {} });
+  await bidi("webExtension.install", { extensionData: { type: "path", path: extensionDir } });
 }
 
 before(async () => {
   host = await startSite();
-  const env = { FOX_BRIDGE_HOME: path.join(tempDir, "home"), FOX_BRIDGE_PORT: await freePort() };
+  port = await freePort();
+  const env = { FOX_BRIDGE_HOME: path.join(tempDir, "home"), FOX_BRIDGE_PORT: port };
   chat = await startChat(env);
   await waitForStatus(chat, /^Waiting/);
-  const token = fs.readFileSync(path.join(env.FOX_BRIDGE_HOME, "token"), "utf8").trim();
-  await startFirefox(copyExtension(token, Number(env.FOX_BRIDGE_PORT)));
+  token = fs.readFileSync(path.join(env.FOX_BRIDGE_HOME, "token"), "utf8").trim();
+  await startFirefox(copyExtension(token, Number(port)));
   await waitForStatus(chat, /^Connected/, 100);
 });
 
@@ -233,4 +254,92 @@ test("does not wait for pages that load at once", async () => {
   }
   await use("navigate", { url: `http://${host}/#part` }); // same page, nothing to load
   assert.ok(Date.now() - started < 10000, `took ${Date.now() - started} ms`);
+});
+
+// Saves the list of blocked sites in the popup and returns what the popup shows.
+async function saveBlockedSites(lines) {
+  const url = `moz-extension://${TEST_UUID}/popup.html#${encodeURIComponent(lines)}`;
+  const tabId = Number.parseInt(await use("tabs", { action: "new", url }));
+  let shown = "";
+  // Saving reconnects the extension, so some of these calls may fail.
+  for (let i = 0; i < 50 && !shown.includes("Popup:"); i++) {
+    await sleep(100);
+    shown = await callText(chat, "tabs", { action: "list", query: "Popup:" });
+  }
+  await use("tabs", { action: "close", tabId });
+  return shown;
+}
+
+test("blocks the sites from the popup, with their subdomains", async () => {
+  const sitePort = host.split(":")[1];
+  const secret = (name) => `http://${name}:${sitePort}/second`;
+  // The user already has a private page open.
+  const privateTab = Number.parseInt(await use("tabs", { action: "new", url: secret("my.private.localhost") }));
+  await open("/");
+  assert.match(await saveBlockedSites("https://www.Private.localhost/login\n\n"), / \/ private\.localhost \|/);
+
+  // The list of tabs shows that the tab exists, but not what is in it.
+  const list = await use("tabs", { action: "list" });
+  assert.match(list, new RegExp(`^${privateTab} \\| \\(blocked site\\) \\| $`, "m"));
+  assert.equal(await use("tabs", { action: "list", query: "Second" }), "No tabs match.");
+
+  const attempts = [
+    ["read", { mode: "text", tabId: privateTab }],
+    ["read", { mode: "elements", tabId: privateTab }],
+    ["act", { action: "click", x: 5, y: 5, tabId: privateTab }],
+    ["screenshot", { tabId: privateTab }],
+    ["navigate", { url: "back", tabId: privateTab }],
+    ["tabs", { action: "activate", tabId: privateTab }],
+    ["tabs", { action: "close", tabId: privateTab }],
+    ["navigate", { url: secret("private.localhost") }],
+    ["navigate", { url: secret("PRIVATE.localhost.") }],
+    ["tabs", { action: "new", url: secret("a.b.private.localhost") }],
+  ];
+  for (const [name, args] of attempts) {
+    const result = await callTool(chat, name, args);
+    assert.match(String(result.content[0].text), /user blocked this site/, `${name} ${JSON.stringify(args)}`);
+  }
+
+  // A page on another site that leads to the blocked site.
+  await open(`/redirect?${encodeURIComponent(secret("private.localhost"))}`);
+  assert.match(await callText(chat, "read", { mode: "text" }), /user blocked this site/);
+
+  // Other sites still work, also if the name only looks similar.
+  await use("tabs", { action: "new", url: secret("notprivate.localhost") });
+  assert.match(await use("tabs", { action: "list", query: "notprivate" }), /Second/);
+});
+
+test("the popup explains a wrong line and does not save it", async () => {
+  assert.match(await saveBlockedSites("not a site"), /Popup: Not saved\. This is not a site: not a site/);
+});
+
+test("Claude cannot change the settings through the popup page", async () => {
+  const tabId = Number.parseInt(await use("tabs", { action: "new", url: `moz-extension://${TEST_UUID}/popup.html` }));
+  for (const [name, args] of [["read", { mode: "elements" }], ["act", { action: "click", x: 5, y: 5 }]]) {
+    assert.match(await callText(chat, name, { ...args, tabId }), /does not allow extensions on this page/);
+  }
+});
+
+// Keep this test last: it stops the server.
+test("the extension does not obey or trust a stranger on the port", { timeout: 15000 }, async (t) => {
+  await chat.close();
+  const stranger = new WebSocketServer({ host: "127.0.0.1", port: Number(port) });
+  t.after(() => {
+    for (const ws of stranger.clients) ws.terminate();
+    stranger.close();
+  });
+  const received = [];
+  const ws = await new Promise((resolve) => stranger.on("connection", resolve)); // the extension reconnects
+  ws.on("message", (raw) => received.push(String(raw)));
+  const closed = new Promise((resolve) => ws.on("close", resolve));
+
+  ws.send(JSON.stringify({ type: "welcome" }));
+  ws.send(JSON.stringify({ id: 1, method: "tabs_list", params: {} }));
+  await sleep(1000);
+  assert.equal(received.length, 1, `the extension answered: ${received[1]}`);
+  assert.ok(!received[0].includes(token), "the key was sent");
+
+  ws.send(JSON.stringify({ type: "challenge", nonce: newNonce(), proof: "0".repeat(64) }));
+  await closed; // a wrong proof ends the connection
+  assert.equal(received.length, 1);
 });
