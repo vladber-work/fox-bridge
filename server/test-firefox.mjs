@@ -42,6 +42,7 @@ const PAGES = {
     <script>document.querySelector("svg").addEventListener("click", () => { document.title = "svg clicked"; });</script>`,
   "/svg-link": `<title>Svg link</title><style>body { margin: 0 }</style>
     <a href="/second"><svg width="100" height="100"><rect width="100" height="100"/></svg></a>`,
+  "/sleeps": "<title>Sleeps</title><h1>Awake again</h1>",
   "/closes": "<title>Closes</title><button onclick='window.close()'>Close me</button>",
 };
 
@@ -67,7 +68,14 @@ function copyExtension(token, port) {
   manifest.background.scripts.push("test-settings.js");
   fs.writeFileSync(manifestFile, JSON.stringify(manifest));
   // Does what a user does in the popup: saves the key and the port.
-  fs.writeFileSync(path.join(dir, "test-settings.js"), `browser.storage.local.set(${JSON.stringify({ token, port })});`);
+  fs.writeFileSync(path.join(dir, "test-settings.js"), `browser.storage.local.set(${JSON.stringify({ token, port })});
+    // Unloads the page /sleeps once, like Firefox does with old tabs after a restart.
+    let slept = false;
+    browser.tabs.onUpdated.addListener((id, info, tab) => {
+      if (slept || info.status !== "complete" || !tab.url.endsWith("/sleeps")) return;
+      slept = true;
+      setTimeout(() => browser.tabs.discard(id), 300);
+    });`);
   // Acts like a user in the real popup: types the text after # into the list and clicks Save.
   fs.appendFileSync(path.join(dir, "popup.html"), '<script src="test-popup.js"></script>');
   fs.writeFileSync(path.join(dir, "test-popup.js"), `setTimeout(() => {
@@ -211,6 +219,32 @@ test("takes a PNG screenshot", async () => {
   const { content } = await callTool(chat, "screenshot");
   assert.equal(content[0].mimeType, "image/png");
   assert.equal(Buffer.from(content[0].data, "base64").subarray(1, 4).toString(), "PNG");
+});
+
+test("works in a background tab without switching to it", async () => {
+  await open("/");
+  const front = (await callTool(chat, "screenshot")).content[0].data;
+  const tabId = Number.parseInt(await use("tabs", { action: "new", url: `http://${host}/form` }));
+  const { content } = await callTool(chat, "screenshot", { tabId });
+  assert.equal(content[0].type, "image", content[0].text);
+  assert.notEqual(content[0].data, front); // the picture shows the other tab
+
+  const found = await use("read", { mode: "find", query: "City", tabId });
+  await use("act", { action: "type", ref: found.match(/ref_\d+/)[0], text: "Oslo", tabId });
+  await use("act", { action: "key", key: "Enter", tabId });
+  assert.match(await use("read", { mode: "text", tabId }), /sent\?city=Oslo/);
+
+  assert.match(await use("tabs", { action: "list", query: "Start" }), /\*/); // still the active tab
+  await use("tabs", { action: "close", tabId });
+});
+
+test("wakes up a tab that Firefox has unloaded", { timeout: 20000 }, async () => {
+  await open("/");
+  const tabId = Number.parseInt(await use("tabs", { action: "new", url: `http://${host}/sleeps` }));
+  await sleep(1000); // the tab is unloaded now
+  assert.match(await use("read", { mode: "text", tabId }), /Awake again/);
+  assert.match(await use("tabs", { action: "list", query: "Start" }), /\*/);
+  await use("tabs", { action: "close", tabId });
 });
 
 test("opens, finds, activates and closes tabs", async () => {

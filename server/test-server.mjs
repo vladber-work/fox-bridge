@@ -78,7 +78,7 @@ test("offers six tools and reports the package version", async () => {
   assert.deepEqual(tools.map((t) => t.name).sort(), ["act", "navigate", "read", "screenshot", "status", "tabs"]);
   // Only tools that never change anything may say so.
   const readOnly = tools.filter((t) => t.annotations?.readOnlyHint).map((t) => t.name);
-  assert.deepEqual(readOnly.sort(), ["read", "status"]);
+  assert.deepEqual(readOnly.sort(), ["read", "screenshot", "status"]);
   const pkg = JSON.parse(fs.readFileSync(new URL("./package.json", import.meta.url), "utf8"));
   assert.equal(chatA.getServerVersion().version, pkg.version);
 });

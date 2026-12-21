@@ -315,10 +315,12 @@ const INSTRUCTIONS = [
   "The built-in browser and Claude in Chrome cannot see Firefox tabs, so do not use them instead.",
   "If the tools are deferred, load them with ToolSearch query",
   '"select:mcp__fox-bridge__status,mcp__fox-bridge__tabs,mcp__fox-bridge__navigate,mcp__fox-bridge__read,mcp__fox-bridge__act,mcp__fox-bridge__screenshot".',
+  "The user keeps browsing while you work. Unless they ask about the page they have open, open your own tab with tabs new and pass its tabId in every call.",
+  "Other tools work in background tabs, so do not activate a tab unless the user asks to see it.",
   "To save context, find a tab with tabs list and a query instead of listing all windows, and read page text in parts.",
 ].join(" ");
 
-const mcp = new McpServer({ name: "fox-bridge", version: "0.4.0" }, { instructions: INSTRUCTIONS });
+const mcp = new McpServer({ name: "fox-bridge", version: "0.4.1" }, { instructions: INSTRUCTIONS });
 
 const text = (value) => ({ content: [{ type: "text", text: String(value) }] });
 const fail = (err) => ({ content: [{ type: "text", text: `Error: ${err.message}` }], isError: true });
@@ -348,7 +350,7 @@ mcp.registerTool("status", {
 }));
 
 mcp.registerTool("tabs", {
-  description: "Firefox tabs. list: front window only unless all=true; * marks the active tab.",
+  description: "Firefox tabs. list: front window only unless all=true; * marks the active tab. new: opens in the background. activate: switches the user's view, only if they ask.",
   inputSchema: {
     action: z.enum(["list", "new", "close", "activate"]),
     tabId: z.number().int().optional().describe("For close and activate."),
@@ -418,9 +420,9 @@ mcp.registerTool("act", {
 }));
 
 mcp.registerTool("screenshot", {
-  description: "Screenshot of the visible part of a tab (brings it to the front). Pixels match click x,y.",
+  description: "Screenshot of the visible part of a tab. Works in background tabs. Pixels match click x,y.",
   inputSchema: { tabId },
-  annotations: { readOnlyHint: false, destructiveHint: false }, // it may switch tabs
+  annotations: READ_ONLY,
 }, run(async (args) => {
   const dataUrl = await call("screenshot", args);
   const base64 = String(dataUrl).replace(/^data:image\/\w+;base64,/, "");
