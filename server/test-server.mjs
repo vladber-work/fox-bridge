@@ -11,7 +11,7 @@ import { spawn } from "node:child_process";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { callText, callTool, closeChats, freePort, makeProof, newNonce, serverFile, startChat, waitForStatus } from "./test-helpers.mjs";
+import { callText, callTool, closeChats, freePort, makeProof, newNonce, serverFile, sleep, startChat, waitForStatus, writeFakeClaude } from "./test-helpers.mjs";
 
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "fox-bridge-test-"));
 let port, token, chatA, chatB;
@@ -52,7 +52,12 @@ async function connectExtension() {
 
 before(async () => {
   port = await freePort();
-  const env = { FOX_BRIDGE_PORT: port, FOX_BRIDGE_HOME: path.join(tempDir, "home") };
+  const env = {
+    FOX_BRIDGE_PORT: port,
+    FOX_BRIDGE_HOME: path.join(tempDir, "home"),
+    FOX_BRIDGE_CLAUDE: writeFakeClaude(path.join(tempDir, "claude.cjs")),
+    CLAUDE_TEST: "1", // must not reach the claude that answers the side panel
+  };
   chatA = await startChat(env);
   await waitForStatus(chatA, /^Waiting/);
   chatB = await startChat(env);
@@ -247,4 +252,80 @@ test("tells that an old extension must be updated", async () => {
   ws.on("open", () => ws.send(JSON.stringify({ type: "hello", token })));
   assert.equal(await new Promise((resolve) => ws.on("close", resolve)), 4003);
   assert.match(await callText(chatB, "status"), /extension is too old/);
+});
+
+// Asks like the side panel does. Returns a function that waits for the last event.
+const SESSION = "11111111-2222-4333-8444-555555555555";
+function askFromPanel(ws, id, text, more = {}) {
+  const events = [];
+  const finished = new Promise((resolve) => ws.on("message", (raw) => {
+    const msg = JSON.parse(raw);
+    if (msg.type !== "chatEvent" || msg.id !== id) return;
+    events.push(msg);
+    if (["done", "stopped", "error"].includes(msg.event)) resolve(events);
+  }));
+  ws.send(JSON.stringify({ type: "chat", id, text, sessionId: SESSION, resume: false, tabId: 5, ...more }));
+  return { events, finished };
+}
+const textOf = (events) => events.filter((e) => e.event === "text").map((e) => e.text).join("");
+
+test("answers the side panel in pieces and lets Claude only read", { timeout: 15000 }, async () => {
+  const { ws } = await connect("moz-extension://test", token);
+  const question = "--help is a question, not an option";
+  const events = await askFromPanel(ws, "a", question).finished;
+  assert.deepEqual(events.map((e) => e.event), ["started", "text", "step", "text", "text", "done"]);
+  assert.equal(events[2].text, "Reading the page");
+  const seen = JSON.parse(textOf(events).replace("Let me look.", ""));
+  assert.equal(seen.question, question);
+  assert.equal(seen.tab, "5");
+  assert.deepEqual(seen.leaked, []);
+  const option = (name) => seen.args[seen.args.indexOf(name) + 1];
+  assert.equal(option("--session-id"), SESSION);
+  assert.equal(option("--tools"), "");
+  assert.equal(option("--setting-sources"), "");
+  assert.equal(option("--permission-mode"), "default");
+  assert.ok(seen.args.includes("--strict-mcp-config"));
+  assert.equal(option("--allowedTools"), "mcp__fox-bridge__status,mcp__fox-bridge__read,mcp__fox-bridge__screenshot");
+  assert.equal(JSON.parse(option("--mcp-config")).mcpServers["fox-bridge"].env.FOX_BRIDGE_PORT, port);
+
+  const [crashed] = await askFromPanel(ws, "b", "crash").finished;
+  assert.match(crashed.text, /without an answer \(code 3\)/);
+  const [refused] = await askFromPanel(ws, "c", "hi", { sessionId: "--dangerously-skip-permissions" }).finished;
+  assert.match(refused.text, /Wrong question format/);
+  ws.close();
+  await waitForStatus(chatB, /^Waiting/);
+});
+
+test("stops an answer when the user or Firefox leaves", { timeout: 15000 }, async () => {
+  const { ws } = await connect("moz-extension://test", token);
+  const first = askFromPanel(ws, "a", "hang");
+  while (!textOf(first.events)) await sleep(20);
+  const [refused] = await askFromPanel(ws, "b", "too early").finished;
+  assert.match(refused.text, /still answering/);
+  ws.send(JSON.stringify({ type: "chatStop", id: "b" })); // another question: must change nothing
+  await sleep(200);
+  assert.equal(first.events.at(-1).event, "text");
+  ws.send(JSON.stringify({ type: "chatStop", id: "a" }));
+  assert.equal((await first.finished).at(-1).event, "stopped");
+
+  const second = askFromPanel(ws, "c", "hang");
+  while (!textOf(second.events)) await sleep(20);
+  ws.close();
+  await waitForStatus(chatB, /^Waiting/);
+  await sleep(300);
+  const next = await connect("moz-extension://test", token);
+  assert.equal((await askFromPanel(next.ws, "d", "again", { resume: true }).finished).at(-1).event, "done");
+  next.ws.close();
+  await waitForStatus(chatB, /^Waiting/);
+});
+
+test("uses the tab of the panel when Claude names no tab", async () => {
+  const ws = await connectExtension();
+  const chat = await startChat({ FOX_BRIDGE_PORT: port, FOX_BRIDGE_HOME: path.join(tempDir, "home"), FOX_BRIDGE_TAB: "5" });
+  await waitForStatus(chat, /^Connected/);
+  const sentTab = async (args) => JSON.parse(await callText(chat, "read", { mode: "find", query: "x", ...args })).params.tabId;
+  assert.equal(await sentTab({}), 5);
+  assert.equal(await sentTab({ tabId: 8 }), 8);
+  await chat.close();
+  ws.close();
 });

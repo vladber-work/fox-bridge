@@ -1,0 +1,119 @@
+// Fox Bridge side panel: a chat with Claude about the page in this window.
+// background.js passes the messages to the server and back.
+
+const $ = (id) => document.getElementById(id);
+const port = browser.runtime.connect(); // closes together with the panel
+
+let connected = false;
+let chat = newChat();
+let waiting = null; // { id, note } while Claude is answering
+let answer = null; // the piece of the answer that is growing now
+
+function newChat() {
+  return { sessionId: crypto.randomUUID(), resume: false };
+}
+
+// ---------- Messages on the screen ----------
+
+function addMessage(text, cls) {
+  const list = $("messages");
+  // Follow the answer, unless the user scrolled up to read something.
+  const atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
+  const element = document.createElement("div");
+  element.className = `message ${cls}`;
+  element.textContent = text; // never innerHTML: the answer may contain text from any page
+  list.append(element);
+  if (waiting?.note) list.append(waiting.note); // "Working..." stays the last line
+  if (atEnd || cls === "user") list.scrollTop = list.scrollHeight;
+  return element;
+}
+
+function addText(text) {
+  const list = $("messages");
+  const atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
+  answer ??= addMessage("", "claude");
+  answer.append(text);
+  if (atEnd) list.scrollTop = list.scrollHeight;
+}
+
+function finish(text, cls) {
+  waiting.note.remove();
+  waiting = null;
+  answer = null;
+  if (text) addMessage(text, cls);
+  updateButtons();
+}
+
+function updateButtons() {
+  $("send").textContent = waiting ? "Stop" : "Send";
+  $("send").disabled = !connected;
+  $("new").disabled = Boolean(waiting);
+}
+
+function showStatus({ state, chat: serverHasChat }) {
+  connected = state === "connected" && serverHasChat;
+  if (connected) $("status").textContent = "";
+  else if (state === "connected") $("status").textContent = "The Fox Bridge program is too old for the panel. Update it and restart Claude.";
+  else $("status").textContent = "Not connected. Start Claude on this computer and check the Fox Bridge icon.";
+  if (!connected && waiting) finish("The connection was lost before Claude answered.", "error");
+  updateButtons();
+}
+
+// ---------- Questions and answers ----------
+
+async function ask() {
+  const text = $("question").value.trim();
+  if (!text || !connected || waiting) return;
+  $("question").value = "";
+  addMessage(text, "user");
+  const id = crypto.randomUUID();
+  waiting = { id, note: null };
+  waiting.note = addMessage("Working...", "note");
+  updateButtons();
+  // Remember the tab now: the user may switch to another one while Claude works.
+  const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+  port.postMessage({ type: "chat", id, text, tabId: tab.id, ...chat });
+}
+
+port.onMessage.addListener((msg) => {
+  if (msg.id !== waiting?.id) return;
+  if (msg.event === "started") chat.resume = true;
+  if (msg.event === "text") addText(msg.text);
+  if (msg.event === "step") {
+    answer = null; // the text after this step is a new piece
+    addMessage(msg.text, "step");
+  }
+  if (msg.event === "done") finish();
+  if (msg.event === "stopped") finish("Stopped.", "note");
+  if (msg.event === "error") finish(msg.text, "error");
+});
+
+$("form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  ask();
+});
+
+$("send").addEventListener("click", (event) => {
+  if (!waiting) return; // the form sends the question
+  event.preventDefault();
+  port.postMessage({ type: "chatStop", id: waiting.id });
+});
+
+$("new").addEventListener("click", () => {
+  chat = newChat();
+  $("messages").textContent = "";
+  $("question").focus();
+});
+
+$("question").addEventListener("keydown", (event) => {
+  // isComposing: Enter that only confirms a word in Chinese or Japanese input.
+  if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
+  event.preventDefault();
+  ask();
+});
+
+browser.runtime.onMessage.addListener((msg) => {
+  if (msg.type === "status") showStatus(msg);
+});
+
+browser.runtime.sendMessage({ type: "getStatus" }).then(showStatus);

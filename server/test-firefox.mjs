@@ -12,7 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import WebSocket, { WebSocketServer } from "ws";
-import { callText, callTool, closeChats, freePort, newNonce, sleep, startChat, waitForStatus } from "./test-helpers.mjs";
+import { callText, callTool, closeChats, freePort, newNonce, sleep, startChat, waitForStatus, writeFakeClaude } from "./test-helpers.mjs";
 
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "fox-bridge-firefox-"));
 // Firefox gives every extension a random address. A fixed one lets the tests open the popup.
@@ -83,6 +83,32 @@ function copyExtension(token, port) {
     $("save").click();
     setTimeout(() => { document.title = "Popup: " + $("status").textContent + " / " + $("blocked").value; }, 300);
   }, 300);`); // the popup needs a moment to load its settings
+  // Acts like a user in the side panel. After # comes a list of steps: a question to send,
+  // or STOP, or NEW. The tab title then shows all messages, and [ready] when Claude is not working.
+  fs.appendFileSync(path.join(dir, "panel.html"), '<script src="test-panel.js"></script>');
+  fs.writeFileSync(path.join(dir, "test-panel.js"), `(async () => {
+    const until = async (check) => { while (!check()) await new Promise((r) => setTimeout(r, 50)); };
+    setInterval(() => {
+      const messages = [...document.querySelectorAll(".message")].map((m) => m.className.slice(8) + ": " + m.textContent);
+      document.title = "Panel " + (finished && !waiting ? "[ready] " : "") + messages.join(" | ");
+    }, 50);
+    let finished = false;
+    await until(() => connected);
+    for (const step of JSON.parse(decodeURIComponent(location.hash.slice(1)))) {
+      if (step === "STOP") {
+        await until(() => document.querySelector(".claude"));
+        $("send").click();
+      } else if (step === "NEW") {
+        await until(() => !waiting);
+        $("new").click();
+      } else {
+        await until(() => !waiting);
+        $("question").value = step;
+        $("send").click();
+      }
+    }
+    finished = true;
+  })();`);
   return dir;
 }
 
@@ -134,7 +160,11 @@ async function startFirefox(extensionDir) {
 before(async () => {
   host = await startSite();
   port = await freePort();
-  const env = { FOX_BRIDGE_HOME: path.join(tempDir, "home"), FOX_BRIDGE_PORT: port };
+  const env = {
+    FOX_BRIDGE_HOME: path.join(tempDir, "home"),
+    FOX_BRIDGE_PORT: port,
+    FOX_BRIDGE_CLAUDE: writeFakeClaude(path.join(tempDir, "claude.cjs")),
+  };
   chat = await startChat(env);
   await waitForStatus(chat, /^Waiting/);
   token = fs.readFileSync(path.join(env.FOX_BRIDGE_HOME, "token"), "utf8").trim();
@@ -357,6 +387,51 @@ test("Claude cannot change the settings through the popup page", async () => {
   for (const [name, args] of [["read", { mode: "elements" }], ["act", { action: "click", x: 5, y: 5 }]]) {
     assert.match(await callText(chat, name, { ...args, tabId }), /does not allow extensions on this page/);
   }
+});
+
+// The panel is opened in a tab here, because Firefox opens a sidebar only after a real click.
+async function usePanel(steps, pattern = /\[ready\]/, tries = 100) {
+  const url = `moz-extension://${TEST_UUID}/panel.html#${encodeURIComponent(JSON.stringify(steps))}`;
+  const tabId = Number.parseInt(await use("tabs", { action: "new", url }));
+  let line;
+  for (let i = 0; i < tries && !pattern.test(line); i++) {
+    await sleep(100);
+    line = (await use("tabs", { action: "list" })).split("\n").find((l) => l.startsWith(`${tabId} `));
+  }
+  assert.match(line, pattern);
+  return { line, close: () => use("tabs", { action: "close", tabId }) };
+}
+
+test("the side panel shows steps and the answer, and continues the chat", { timeout: 30000 }, async () => {
+  const userTab = Number.parseInt((await use("tabs", { action: "list" })).split("\n").find((l) => /^\d+ \*/.test(l)));
+  const { line, close } = await usePanel(["<b>One</b>", "Two"]);
+  const [first, second] = line.split("| user: Two |");
+  assert.match(first, /user: <b>One<\/b> \| claude: Let me look\. \| step: Reading the page \| claude: \{"question":"<b>One<\/b>","resumed":false/);
+  assert.ok(first.includes(`"tab":"${userTab}"`), first);
+  assert.match(second, /"question":"Two","resumed":true/);
+  const session = (text) => text.match(/"(?:--session-id|--resume)","([0-9a-f-]{36})"/)[1];
+  assert.equal(session(first), session(second));
+  await close();
+});
+
+test("New chat clears the panel and forgets the conversation", { timeout: 30000 }, async () => {
+  const { line, close } = await usePanel(["One", "NEW", "Two"]);
+  assert.doesNotMatch(line, /user: One/);
+  assert.match(line, /"question":"Two","resumed":false/);
+  await close();
+});
+
+test("the panel shows errors, and Stop or closing it stops Claude", { timeout: 30000 }, async () => {
+  const { line, close } = await usePanel(["crash", "hang", "STOP"]);
+  assert.match(line, /user: crash \| error: Claude stopped without an answer .*\| user: hang \| claude: Half an ans \| note: Stopped\./);
+  await close();
+
+  const closed = await usePanel(["hang"], /Half an ans/);
+  await closed.close();
+  await sleep(500);
+  const next = await usePanel(["again"]);
+  assert.match(next.line, /"question":"again"/);
+  await next.close();
 });
 
 // Keep this test last: it stops the server.

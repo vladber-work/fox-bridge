@@ -9,6 +9,7 @@ const LOAD_TIMEOUT_MS = 20000;
 let ws = null;
 let state = "off"; // off | no-key | connecting | connected | bad-key
 let retryTimer = null;
+let serverHasChat = false; // an older server cannot answer the side panel
 let blockedSites = []; // loaded in connect(), so always before the first command
 
 // ---------- Settings and connection ----------
@@ -34,12 +35,14 @@ async function getSettings() {
   return s;
 }
 
+const getStatus = () => ({ state, chat: serverHasChat });
+
 function setState(next) {
   state = next;
   const badge = { connected: "ON", "bad-key": "KEY", "no-key": "KEY" }[next] || "";
   browser.browserAction.setBadgeText({ text: badge });
   browser.browserAction.setBadgeBackgroundColor({ color: next === "connected" ? "#2e7d32" : "#c62828" });
-  browser.runtime.sendMessage({ type: "status", state }).catch(() => {}); // popup may be closed
+  browser.runtime.sendMessage({ type: "status", ...getStatus() }).catch(() => {}); // popup and panel may be closed
 }
 
 function disconnect() {
@@ -93,7 +96,15 @@ async function connect() {
       socket.send(JSON.stringify({ type: "proof", proof: await makeProof(token, "client", nonce, msg.nonce) }));
       return;
     }
-    if (msg.type === "welcome") return setState("connected");
+    if (msg.type === "welcome") {
+      serverHasChat = Boolean(msg.chat);
+      return setState("connected");
+    }
+    if (msg.type === "chatEvent") {
+      questions.get(msg.id)?.postMessage(msg);
+      if (["done", "stopped", "error"].includes(msg.event)) questions.delete(msg.id);
+      return;
+    }
     if (msg.id === undefined) return;
     try {
       const result = await runCommand(msg.method, msg.params || {});
@@ -121,8 +132,29 @@ async function connect() {
 browser.storage.onChanged.addListener(() => connect());
 
 browser.runtime.onMessage.addListener((msg) => {
-  if (msg && msg.type === "getStatus") return getManaged().then((m) => ({ state, managed: Boolean(m.token) }));
+  if (msg && msg.type === "getStatus") return getManaged().then((m) => ({ ...getStatus(), managed: Boolean(m.token) }));
   if (msg && msg.type === "reconnect") { connect(); return Promise.resolve({ ok: true }); }
+});
+
+// ---------- Side panel ----------
+
+const questions = new Map(); // question id -> the panel that waits for the answer
+
+// Every window has its own panel. A panel keeps a port open while it is visible.
+browser.runtime.onConnect.addListener((port) => {
+  const send = (msg) => { if (state === "connected") ws.send(JSON.stringify(msg)); };
+  port.onMessage.addListener((msg) => {
+    if (msg.type === "chat") questions.set(msg.id, port);
+    send(msg); // chat or chatStop
+  });
+  // The user closed the panel, so nobody needs the answer.
+  port.onDisconnect.addListener(() => {
+    for (const [id, owner] of questions) {
+      if (owner !== port) continue;
+      questions.delete(id);
+      send({ type: "chatStop", id });
+    }
+  });
 });
 
 connect();

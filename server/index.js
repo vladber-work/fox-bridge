@@ -14,6 +14,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { askClaude, stopClaude } from "./panel.js";
 
 const PORT = Number(process.env.FOX_BRIDGE_PORT || 17320);
 const CONFIG_DIR = process.env.FOX_BRIDGE_HOME || path.join(os.homedir(), ".fox-bridge");
@@ -24,6 +25,8 @@ const EXTENSION_ID = "fox-bridge@vladber";
 const MANAGED_FILE = path.join(
   os.homedir(), "Library", "Application Support", "Mozilla", "ManagedStorage", `${EXTENSION_ID}.json`
 );
+// Set when Claude answers the side panel: the tab from which the user asked.
+const DEFAULT_TAB = process.env.FOX_BRIDGE_TAB ? Number(process.env.FOX_BRIDGE_TAB) : undefined;
 const COMMAND_TIMEOUT_MS = 30000;
 const HUB_TIMEOUT_MS = 3000; // how long a relay waits for the hub to accept it
 
@@ -205,10 +208,14 @@ function onHubConnection(ws, req) {
         extension = ws;
         log("extension connected");
       }
-      ws.send(JSON.stringify({ type: "welcome" }));
+      ws.send(JSON.stringify({ type: "welcome", chat: true })); // chat: this server can answer the side panel
       return;
     }
 
+    if (fromExtension && msg.type === "chat") {
+      return askClaude(msg, (event) => ws.send(JSON.stringify({ type: "chatEvent", id: msg.id, ...event })));
+    }
+    if (fromExtension && msg.type === "chatStop") return stopClaude(msg.id);
     if (fromExtension) return settle(msg);
 
     // A relay asks the hub to run a command.
@@ -224,6 +231,7 @@ function onHubConnection(ws, req) {
     clearTimeout(authTimer);
     if (extension === ws) {
       extension = null;
+      stopClaude();
       rejectAll("Firefox disconnected");
       log("extension disconnected");
     }
@@ -290,7 +298,8 @@ function becomeRelay() {
 }
 
 // Send one command to Firefox, directly (hub) or through the hub (relay).
-function call(method, params = {}) {
+function call(method, args = {}) {
+  const params = { ...args, tabId: args.tabId ?? DEFAULT_TAB };
   if (role === "hub") return hubCall(method, params);
   if (role === "relay" && hubSocket) {
     const id = nextId++;
@@ -320,7 +329,7 @@ const INSTRUCTIONS = [
   "To save context, find a tab with tabs list and a query instead of listing all windows, and read page text in parts.",
 ].join(" ");
 
-const mcp = new McpServer({ name: "fox-bridge", version: "0.4.1" }, { instructions: INSTRUCTIONS });
+const mcp = new McpServer({ name: "fox-bridge", version: "0.5.0" }, { instructions: INSTRUCTIONS });
 
 const text = (value) => ({ content: [{ type: "text", text: String(value) }] });
 const fail = (err) => ({ content: [{ type: "text", text: `Error: ${err.message}` }], isError: true });
