@@ -157,24 +157,28 @@ async function resolveTab(tabId) {
 async function resolveLoadedTab(tabId) {
   const tab = await resolveTab(tabId);
   if (!tab.discarded) return tab;
-  // Firefox first reports "complete" for the restored empty tab, and only then
-  // starts to load the page. So wait for "loading" before waiting for the end.
-  const started = waitForLoad(tab.id, "loading");
+  const loaded = waitForLoad(tab.id, true);
   await browser.tabs.reload(tab.id);
-  await started;
-  await waitForLoad(tab.id);
+  await loaded;
   return resolveTab(tab.id); // the address may have changed
 }
 
 // Resolves when the tab finishes loading (or after a timeout, without failing).
-function waitForLoad(tabId, status = "complete") {
+// For an unloaded tab, Firefox first reports "complete" for the restored empty tab
+// and only then starts loading, so afterLoading waits for "loading" first.
+function waitForLoad(tabId, afterLoading = false) {
   return new Promise((resolve) => {
+    let sawLoading = !afterLoading;
     const done = () => {
       clearTimeout(timer);
       browser.tabs.onUpdated.removeListener(listener);
       resolve();
     };
-    const listener = (id, info) => { if (id === tabId && info.status === status) done(); };
+    const listener = (id, info) => {
+      if (id !== tabId) return;
+      if (info.status === "loading") sawLoading = true;
+      else if (sawLoading && info.status === "complete") done();
+    };
     const timer = setTimeout(done, LOAD_TIMEOUT_MS);
     browser.tabs.onUpdated.addListener(listener);
   });
@@ -252,7 +256,7 @@ async function runCommand(method, p) {
     case "navigate": {
       const tab = await resolveTab(p.tabId);
       checkAllowed(normalizeUrl(p.url));
-      const loaded = waitForLoad(tab.id);
+      const loaded = waitForLoad(tab.id, tab.discarded);
       if (p.url === "back") await browser.tabs.goBack(tab.id);
       else if (p.url === "forward") await browser.tabs.goForward(tab.id);
       else await browser.tabs.update(tab.id, { url: normalizeUrl(p.url) });

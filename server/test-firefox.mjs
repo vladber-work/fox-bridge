@@ -69,11 +69,11 @@ function copyExtension(token, port) {
   fs.writeFileSync(manifestFile, JSON.stringify(manifest));
   // Does what a user does in the popup: saves the key and the port.
   fs.writeFileSync(path.join(dir, "test-settings.js"), `browser.storage.local.set(${JSON.stringify({ token, port })});
-    // Unloads the page /sleeps once, like Firefox does with old tabs after a restart.
-    let slept = false;
+    // Unloads /sleeps pages once per URL, like Firefox does with old tabs after a restart.
+    const slept = new Set();
     browser.tabs.onUpdated.addListener((id, info, tab) => {
-      if (slept || info.status !== "complete" || !tab.url.endsWith("/sleeps")) return;
-      slept = true;
+      if (info.status !== "complete" || !tab.url.includes("/sleeps") || slept.has(tab.url)) return;
+      slept.add(tab.url);
       setTimeout(() => browser.tabs.discard(id), 300);
     });`);
   // Acts like a user in the real popup: types the text after # into the list and clicks Save.
@@ -245,6 +245,11 @@ test("wakes up a tab that Firefox has unloaded", { timeout: 20000 }, async () =>
   assert.match(await use("read", { mode: "text", tabId }), /Awake again/);
   assert.match(await use("tabs", { action: "list", query: "Start" }), /\*/);
   await use("tabs", { action: "close", tabId });
+
+  const navTab = Number.parseInt(await use("tabs", { action: "new", url: `http://${host}/sleeps?nav` }));
+  await sleep(1000); // the tab is unloaded now
+  assert.match(await use("navigate", { url: `http://${host}/second`, tabId: navTab }), /\| Second \|/);
+  await use("tabs", { action: "close", tabId: navTab });
 });
 
 test("opens, finds, activates and closes tabs", async () => {
