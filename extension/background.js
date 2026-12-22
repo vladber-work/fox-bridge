@@ -152,15 +152,33 @@ async function resolveTab(tabId) {
   return tab;
 }
 
+// Like resolveTab, but also loads the page if Firefox unloaded it to save memory
+// (after a restart most tabs are like this).
+async function resolveLoadedTab(tabId) {
+  const tab = await resolveTab(tabId);
+  if (!tab.discarded) return tab;
+  const loaded = waitForLoad(tab.id, true);
+  await browser.tabs.reload(tab.id);
+  await loaded;
+  return resolveTab(tab.id); // the address may have changed
+}
+
 // Resolves when the tab finishes loading (or after a timeout, without failing).
-function waitForLoad(tabId) {
+// For an unloaded tab, Firefox first reports "complete" for the restored empty tab
+// and only then starts loading, so afterLoading waits for "loading" first.
+function waitForLoad(tabId, afterLoading = false) {
   return new Promise((resolve) => {
+    let sawLoading = !afterLoading;
     const done = () => {
       clearTimeout(timer);
       browser.tabs.onUpdated.removeListener(listener);
       resolve();
     };
-    const listener = (id, info) => { if (id === tabId && info.status === "complete") done(); };
+    const listener = (id, info) => {
+      if (id !== tabId) return;
+      if (info.status === "loading") sawLoading = true;
+      else if (sawLoading && info.status === "complete") done();
+    };
     const timer = setTimeout(done, LOAD_TIMEOUT_MS);
     browser.tabs.onUpdated.addListener(listener);
   });
@@ -187,7 +205,7 @@ function tabInfo(t) {
 
 // Runs a command inside the page through content.js.
 async function inPage(tabId, method, params) {
-  const tab = await resolveTab(tabId);
+  const tab = await resolveLoadedTab(tabId);
   try {
     await browser.tabs.executeScript(tab.id, { file: "content.js" });
   } catch (err) {
@@ -238,7 +256,7 @@ async function runCommand(method, p) {
     case "navigate": {
       const tab = await resolveTab(p.tabId);
       checkAllowed(normalizeUrl(p.url));
-      const loaded = waitForLoad(tab.id);
+      const loaded = waitForLoad(tab.id, tab.discarded);
       if (p.url === "back") await browser.tabs.goBack(tab.id);
       else if (p.url === "forward") await browser.tabs.goForward(tab.id);
       else await browser.tabs.update(tab.id, { url: normalizeUrl(p.url) });
@@ -246,15 +264,11 @@ async function runCommand(method, p) {
       return tabInfo(await browser.tabs.get(tab.id));
     }
     case "screenshot": {
-      const tab = await resolveTab(p.tabId);
-      if (!tab.active) {
-        await browser.tabs.update(tab.id, { active: true });
-        await new Promise((r) => setTimeout(r, 300)); // let the tab paint
-      }
+      const tab = await resolveLoadedTab(p.tabId);
+      // captureTab also works for background tabs, so the user stays on their tab.
       // scale 1 = one image pixel per CSS pixel, so x/y from the image work in click.
-      const image = await browser.tabs.captureVisibleTab(tab.windowId, { format: "png", scale: 1 });
-      // Firefox captures the tab in front. Drop the image if the user switched tabs meanwhile.
-      if (!(await resolveTab(tab.id)).active) throw new Error("The user switched to another tab. Try again.");
+      const image = await browser.tabs.captureTab(tab.id, { format: "png", scale: 1 });
+      await resolveTab(tab.id); // drop the image if the tab moved to a blocked site meanwhile
       return image;
     }
     case "get_page_text":

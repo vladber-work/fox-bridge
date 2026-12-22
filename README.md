@@ -66,6 +66,8 @@ Tool descriptions and answers are short on purpose, so they take little room in 
 
 **Why element refs?** `read` gives each element a short name such as `ref_12`, and `act` uses that name. This is more reliable than screen coordinates, which change when the page scrolls. Coordinates still work for things without a ref, such as a canvas.
 
+**Why does Claude work in background tabs?** The user can keep browsing while Claude works. Screenshots use `tabs.captureTab`, which does not switch tabs, and the server asks Claude to open its own tab and to activate one only when the user wants to see it. If Firefox has unloaded a tab to save memory, the extension loads it again first.
+
 **Why does the server stop when the key file is damaged?** An empty key would match an empty answer and let anyone in. It is safer to stop than to run without protection.
 
 **Why a handshake instead of sending the key?** Any program can open the port before the real server does. If the extension sent its key, that program could steal it or send commands. So each side sends a random number, and the other side answers with an HMAC of it. The HMAC can only be made with the key but does not reveal it. The extension runs no commands until the server has proved itself.
@@ -181,7 +183,8 @@ Page text, tab titles, URLs and screenshots that Claude asks for are sent to Cla
 
 * Clicks and key presses are synthetic. Some sites, especially ones with bot protection, may ignore them.
 * Extensions cannot run on Firefox's own pages (`about:...`) or on addons.mozilla.org.
-* A screenshot shows only the visible part of a page and brings the tab to the front of its window.
+* A screenshot shows only the visible part of a page.
+* Firefox slows down some work in background tabs, so a few sites may load or animate slowly there.
 * Content inside iframes and Shadow DOM (used by some web components) is not read.
 * Some sites replace a field when it gets focus (Wikipedia search, for example). Find the element again after the first click.
 * The server must run on the same computer as Firefox. Claude on the web cannot use it.
