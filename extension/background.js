@@ -9,6 +9,7 @@ const LOAD_TIMEOUT_MS = 20000;
 let ws = null;
 let state = "off"; // off | no-key | connecting | connected | bad-key
 let retryTimer = null;
+let serverHasChat = false; // an older server cannot answer the side panel
 let blockedSites = []; // loaded in connect(), so always before the first command
 
 // ---------- Settings and connection ----------
@@ -34,12 +35,14 @@ async function getSettings() {
   return s;
 }
 
+const getStatus = () => ({ state, chat: serverHasChat });
+
 function setState(next) {
   state = next;
   const badge = { connected: "ON", "bad-key": "KEY", "no-key": "KEY" }[next] || "";
   browser.browserAction.setBadgeText({ text: badge });
   browser.browserAction.setBadgeBackgroundColor({ color: next === "connected" ? "#2e7d32" : "#c62828" });
-  browser.runtime.sendMessage({ type: "status", state }).catch(() => {}); // popup may be closed
+  browser.runtime.sendMessage({ type: "status", ...getStatus() }).catch(() => {}); // popup and panel may be closed
 }
 
 function disconnect() {
@@ -93,7 +96,15 @@ async function connect() {
       socket.send(JSON.stringify({ type: "proof", proof: await makeProof(token, "client", nonce, msg.nonce) }));
       return;
     }
-    if (msg.type === "welcome") return setState("connected");
+    if (msg.type === "welcome") {
+      serverHasChat = Boolean(msg.chat);
+      return setState("connected");
+    }
+    if (msg.type === "chatEvent") {
+      questions.get(msg.id)?.port.postMessage(msg);
+      if (["done", "stopped", "error"].includes(msg.event)) forgetQuestion(msg.id);
+      return;
+    }
     if (msg.id === undefined) return;
     try {
       const result = await runCommand(msg.method, msg.params || {});
@@ -118,11 +129,119 @@ async function connect() {
   };
 }
 
-browser.storage.onChanged.addListener(() => connect());
+// The side panel keeps its chats in the same storage. They must not restart the connection.
+browser.storage.onChanged.addListener((changes) => {
+  if (["enabled", "token", "port", "blockedSites"].some((name) => name in changes)) connect();
+});
 
 browser.runtime.onMessage.addListener((msg) => {
-  if (msg && msg.type === "getStatus") return getManaged().then((m) => ({ state, managed: Boolean(m.token) }));
+  if (msg && msg.type === "getStatus") return getManaged().then((m) => ({ ...getStatus(), managed: Boolean(m.token) }));
   if (msg && msg.type === "reconnect") { connect(); return Promise.resolve({ ok: true }); }
+});
+
+// ---------- Side panel ----------
+
+const questions = new Map(); // question id -> the panel that waits for the answer
+
+const permissions = new Map(); // permission id -> { questionId, site, resolve }
+
+function forgetQuestion(id) {
+  questions.delete(id);
+  for (const [permissionId, { questionId, resolve }] of permissions) {
+    if (questionId !== id) continue;
+    permissions.delete(permissionId);
+    resolve(false);
+  }
+}
+
+// Shows the buttons in the panel and waits for the click, unless the user has
+// already allowed everything on this site.
+async function askPermission({ questionId, tool, input, tabId }) {
+  const text = await describeAction(tool, input, tabId);
+  const site = await siteOfAction(tool, input, tabId);
+  const panel = questions.get(questionId);
+  if (!panel) throw new Error("The side panel is closed, so the user cannot allow this.");
+  if (site && panel.sites.has(site)) {
+    panel.port.postMessage({ id: questionId, event: "step", text: `Allowed on this site: ${text}` });
+    return true;
+  }
+  const permissionId = crypto.randomUUID();
+  return new Promise((resolve) => {
+    permissions.set(permissionId, { questionId, site, resolve });
+    panel.port.postMessage({ id: questionId, event: "permission", permissionId, text, site: site && new URL(site).host });
+  });
+}
+
+// The site that the user can allow as a whole, or null if this action always needs a question:
+// the tab list, closing and switching tabs, and "back", which can lead to any site.
+async function siteOfAction(tool, { action, url, tabId }, panelTab) {
+  let address;
+  if (tool === "navigate" || (tool === "tabs" && action === "new")) {
+    if (!url || url === "back" || url === "forward") return null;
+    address = normalizeUrl(url);
+  } else if (tool === "tabs") {
+    return null;
+  } else {
+    address = (await resolveTab(tabId ?? panelTab)).url;
+  }
+  const { protocol, origin } = new URL(address);
+  return protocol === "https:" || protocol === "http:" ? origin : null;
+}
+
+// Tells the user what will happen. Names and addresses come from Firefox and
+// the page, never from Claude: a page could have tricked Claude.
+async function describeAction(tool, input, panelTab) {
+  const { action, url } = input;
+  if (tool === "tabs" && action === "list") return "See the titles and addresses of your open tabs";
+  if (tool === "tabs" && action === "new") return url ? `Open ${normalizeUrl(url)} in a new tab` : "Open a new tab";
+
+  const tab = await resolveTab(input.tabId ?? panelTab);
+  const named = `the tab "${tab.title}" (${tab.url})`;
+  const where = tab.id === panelTab ? "" : ` in ${named}`;
+  if (tool === "tabs" && action === "close") return `Close ${named}`;
+  if (tool === "tabs" && action === "activate") return `Switch to ${named}`;
+  if (tool === "read" || tool === "screenshot") return `Read ${named}`;
+  if (tool === "navigate") {
+    if (url === "back" || url === "forward") return `Go ${url}${where}`;
+    return `Open ${normalizeUrl(url)}${where || " in this tab"}`;
+  }
+  if (tool === "act") {
+    if (action === "scroll") return `Scroll${where}`;
+    const target = `${await inPage(tab.id, "describe_target", input)} on ${new URL(tab.url).host}${where}`;
+    if (action === "click") return `Click ${target}`;
+    if (action === "key") return `Press ${input.key} in ${target}`;
+    if (action === "type") return `${input.clear ? "Replace the text with" : "Type"} "${input.text}" in ${target}`;
+  }
+  throw new Error(`Unknown action: ${tool} ${action || ""}`);
+}
+
+// Every window has its own panel. A panel keeps a port open while it is visible.
+browser.runtime.onConnect.addListener((port) => {
+  const panel = { port, sessionId: null, sites: new Set() }; // sites: allowed until another chat starts
+  const send = (msg) => { if (state === "connected") ws.send(JSON.stringify(msg)); };
+  port.onMessage.addListener((msg) => {
+    if (msg.type === "permissionAnswer") {
+      const permission = permissions.get(msg.permissionId);
+      if (msg.wholeSite && permission?.site) panel.sites.add(permission.site);
+      permission?.resolve(msg.allow === true);
+      permissions.delete(msg.permissionId);
+      return;
+    }
+    if (msg.type === "chat") {
+      if (msg.sessionId !== panel.sessionId) panel.sites.clear();
+      panel.sessionId = msg.sessionId;
+      questions.set(msg.id, panel);
+    }
+    send(msg); // chat or chatStop
+  });
+  // The user closed the panel, so nobody needs the answer.
+  port.onDisconnect.addListener(() => {
+    for (const [id, owner] of questions) {
+      if (owner !== panel) continue;
+      forgetQuestion(id);
+      send({ type: "chatStop", id });
+    }
+  });
 });
 
 connect();
@@ -279,6 +398,8 @@ async function runCommand(method, p) {
     case "press_key":
     case "scroll":
       return inPage(p.tabId, method, p);
+    case "ask_permission":
+      return askPermission(p);
     default:
       throw new Error(`Unknown command: ${method}`);
   }
