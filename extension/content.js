@@ -98,6 +98,15 @@ if (!window.__foxBridge) {
     return parts.join(" ");
   }
 
+  // For the permission question. An icon inside a button counts as the button.
+  function describeTarget({ ref, x, y }) {
+    const target = ref ? byRef(ref) : x !== undefined ? document.elementFromPoint(x, y) : document.activeElement;
+    const el = target?.closest(INTERACTIVE) || target;
+    if (!el || el === document.body) return "the page";
+    const link = el.tagName === "A" ? ` (${clean(el.href, 200)})` : "";
+    return `${roleOf(el)} ${JSON.stringify(nameOf(el))}${link}`;
+  }
+
   function header() {
     return `Page: ${document.title}\nURL: ${location.href}\n`;
   }
@@ -263,6 +272,7 @@ if (!window.__foxBridge) {
 
   const handlers = {
     get_page_text: getPageText, read_page: readPage, find, click, type, press_key: pressKey, scroll,
+    describe_target: describeTarget,
   };
 
   browser.runtime.onMessage.addListener((msg) => {

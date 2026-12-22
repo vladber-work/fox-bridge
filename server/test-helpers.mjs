@@ -35,7 +35,9 @@ export const closeChats = () => Promise.all(chats.map((chat) => chat.close()));
 
 // Stands in for the real claude program, so the tests cost nothing and need no login.
 // Answers in pieces with what it received. "crash" and "hang" make it fail in these ways.
+// "use {tool, args}" asks for permission and then uses the tool, like Claude does.
 export function writeFakeClaude(file) {
+  const sdk = (name) => JSON.stringify(import.meta.resolve(`@modelcontextprotocol/sdk/client/${name}.js`));
   fs.writeFileSync(file, `#!/usr/bin/env node
     const question = require("node:fs").readFileSync(0, "utf8");
     const args = process.argv.slice(2);
@@ -46,6 +48,12 @@ export function writeFakeClaude(file) {
     if (question === "hang") {
       say("Half an ans");
       setInterval(() => {}, 1000);
+    } else if (question.startsWith("use ")) {
+      useTool(JSON.parse(question.slice(4))).then((text) => {
+        say(text);
+        print({ type: "result", subtype: "success", is_error: false, result: text });
+        process.exit(0);
+      });
     } else {
       say("Let me look.");
       print({ type: "assistant", message: { content: [{ type: "tool_use", name: "mcp__fox-bridge__read", input: { mode: "text" } }] } });
@@ -55,6 +63,17 @@ export function writeFakeClaude(file) {
       say(seen.slice(0, 20));
       say(seen.slice(20));
       print({ type: "result", subtype: "success", is_error: false, result: seen });
+    }
+
+    async function useTool({ tool, args: input }) {
+      const { Client } = await import(${sdk("index")});
+      const { StdioClientTransport } = await import(${sdk("stdio")});
+      const client = new Client({ name: "fake-claude", version: "1" });
+      await client.connect(new StdioClientTransport(JSON.parse(args[args.indexOf("--mcp-config") + 1]).mcpServers["fox-bridge"]));
+      const call = async (name, params) => (await client.callTool({ name, arguments: params })).content[0].text;
+      while (await call("status", {}) !== "Connected.") await new Promise((r) => setTimeout(r, 50));
+      const answer = JSON.parse(await call("approve", { tool_name: "mcp__fox-bridge__" + tool, input }));
+      return answer.behavior === "allow" ? call(tool, answer.updatedInput) : answer.message;
     }`, { mode: 0o755 });
   return file;
 }

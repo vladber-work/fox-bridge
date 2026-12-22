@@ -36,7 +36,33 @@ function addText(text) {
   if (atEnd) list.scrollTop = list.scrollHeight;
 }
 
+// Shows what Claude wants to do, with Allow and Deny. No button gets the focus,
+// so an Enter that was meant for the text field cannot allow anything.
+function addPermission({ permissionId, text }) {
+  const card = addMessage(`Claude wants to:\n${text}`, "permission");
+  card.dataset.action = text;
+  const buttons = document.createElement("div");
+  for (const [label, allow] of [["Allow", true], ["Deny", false]]) {
+    const button = document.createElement("button");
+    button.textContent = label;
+    button.className = label.toLowerCase();
+    button.addEventListener("click", () => {
+      port.postMessage({ type: "permissionAnswer", permissionId, allow });
+      closePermission(card, allow ? "Allowed" : "Denied");
+    });
+    buttons.append(button);
+  }
+  card.append(buttons);
+  card.scrollIntoView({ block: "nearest" });
+}
+
+function closePermission(card, result) {
+  card.textContent = `${result}: ${card.dataset.action}`; // also removes the buttons
+  card.className = "message step";
+}
+
 function finish(text, cls) {
+  for (const card of document.querySelectorAll(".permission")) closePermission(card, "Not answered");
   waiting.note.remove();
   waiting = null;
   answer = null;
@@ -82,6 +108,10 @@ port.onMessage.addListener((msg) => {
   if (msg.event === "step") {
     answer = null; // the text after this step is a new piece
     addMessage(msg.text, "step");
+  }
+  if (msg.event === "permission") {
+    answer = null;
+    addPermission(msg);
   }
   if (msg.event === "done") finish();
   if (msg.event === "stopped") finish("Stopped.", "note");

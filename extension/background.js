@@ -102,7 +102,7 @@ async function connect() {
     }
     if (msg.type === "chatEvent") {
       questions.get(msg.id)?.postMessage(msg);
-      if (["done", "stopped", "error"].includes(msg.event)) questions.delete(msg.id);
+      if (["done", "stopped", "error"].includes(msg.event)) forgetQuestion(msg.id);
       return;
     }
     if (msg.id === undefined) return;
@@ -140,10 +140,65 @@ browser.runtime.onMessage.addListener((msg) => {
 
 const questions = new Map(); // question id -> the panel that waits for the answer
 
+const permissions = new Map(); // permission id -> { questionId, resolve }
+
+function forgetQuestion(id) {
+  questions.delete(id);
+  for (const [permissionId, { questionId, resolve }] of permissions) {
+    if (questionId !== id) continue;
+    permissions.delete(permissionId);
+    resolve(false);
+  }
+}
+
+// Shows Allow and Deny in the panel and waits for the click.
+async function askPermission({ questionId, tool, input, tabId }) {
+  const text = await describeAction(tool, input, tabId);
+  const port = questions.get(questionId);
+  if (!port) throw new Error("The side panel is closed, so the user cannot allow this.");
+  const permissionId = crypto.randomUUID();
+  return new Promise((resolve) => {
+    permissions.set(permissionId, { questionId, resolve });
+    port.postMessage({ id: questionId, event: "permission", permissionId, text });
+  });
+}
+
+// Tells the user what will happen. Names and addresses come from Firefox and
+// the page, never from Claude: a page could have tricked Claude.
+async function describeAction(tool, input, panelTab) {
+  const { action, url } = input;
+  if (tool === "tabs" && action === "list") return "See the titles and addresses of your open tabs";
+  if (tool === "tabs" && action === "new") return url ? `Open ${normalizeUrl(url)} in a new tab` : "Open a new tab";
+
+  const tab = await resolveTab(input.tabId ?? panelTab);
+  const named = `the tab "${tab.title}" (${tab.url})`;
+  const where = tab.id === panelTab ? "" : ` in ${named}`;
+  if (tool === "tabs" && action === "close") return `Close ${named}`;
+  if (tool === "tabs" && action === "activate") return `Switch to ${named}`;
+  if (tool === "read" || tool === "screenshot") return `Read ${named}`;
+  if (tool === "navigate") {
+    if (url === "back" || url === "forward") return `Go ${url}${where}`;
+    return `Open ${normalizeUrl(url)}${where || " in this tab"}`;
+  }
+  if (tool === "act") {
+    if (action === "scroll") return `Scroll${where}`;
+    const target = `${await inPage(tab.id, "describe_target", input)} on ${new URL(tab.url).host}${where}`;
+    if (action === "click") return `Click ${target}`;
+    if (action === "key") return `Press ${input.key} in ${target}`;
+    if (action === "type") return `${input.clear ? "Replace the text with" : "Type"} "${input.text}" in ${target}`;
+  }
+  throw new Error(`Unknown action: ${tool} ${action || ""}`);
+}
+
 // Every window has its own panel. A panel keeps a port open while it is visible.
 browser.runtime.onConnect.addListener((port) => {
   const send = (msg) => { if (state === "connected") ws.send(JSON.stringify(msg)); };
   port.onMessage.addListener((msg) => {
+    if (msg.type === "permissionAnswer") {
+      permissions.get(msg.permissionId)?.resolve(msg.allow === true);
+      permissions.delete(msg.permissionId);
+      return;
+    }
     if (msg.type === "chat") questions.set(msg.id, port);
     send(msg); // chat or chatStop
   });
@@ -151,7 +206,7 @@ browser.runtime.onConnect.addListener((port) => {
   port.onDisconnect.addListener(() => {
     for (const [id, owner] of questions) {
       if (owner !== port) continue;
-      questions.delete(id);
+      forgetQuestion(id);
       send({ type: "chatStop", id });
     }
   });
@@ -311,6 +366,8 @@ async function runCommand(method, p) {
     case "press_key":
     case "scroll":
       return inPage(p.tabId, method, p);
+    case "ask_permission":
+      return askPermission(p);
     default:
       throw new Error(`Unknown command: ${method}`);
   }

@@ -269,7 +269,7 @@ function askFromPanel(ws, id, text, more = {}) {
 }
 const textOf = (events) => events.filter((e) => e.event === "text").map((e) => e.text).join("");
 
-test("answers the side panel in pieces and lets Claude only read", { timeout: 15000 }, async () => {
+test("answers the side panel in pieces and allows no tool in advance", { timeout: 15000 }, async () => {
   const { ws } = await connect("moz-extension://test", token);
   const question = "--help is a question, not an option";
   const events = await askFromPanel(ws, "a", question).finished;
@@ -285,7 +285,8 @@ test("answers the side panel in pieces and lets Claude only read", { timeout: 15
   assert.equal(option("--setting-sources"), "");
   assert.equal(option("--permission-mode"), "default");
   assert.ok(seen.args.includes("--strict-mcp-config"));
-  assert.equal(option("--allowedTools"), "mcp__fox-bridge__status,mcp__fox-bridge__read,mcp__fox-bridge__screenshot");
+  assert.ok(!seen.args.some((arg) => /allowed-?tools|dangerously/i.test(arg)));
+  assert.equal(option("--permission-prompt-tool"), "mcp__fox-bridge__approve");
   assert.equal(JSON.parse(option("--mcp-config")).mcpServers["fox-bridge"].env.FOX_BRIDGE_PORT, port);
 
   const [crashed] = await askFromPanel(ws, "b", "crash").finished;
@@ -328,4 +329,56 @@ test("uses the tab of the panel when Claude names no tab", async () => {
   assert.equal(await sentTab({ tabId: 8 }), 8);
   await chat.close();
   ws.close();
+});
+
+test("asks the user before everything except looking at its own tabs", async () => {
+  const { ws } = await connect("moz-extension://test", token);
+  const asked = [];
+  let userSays = false;
+  ws.on("message", (raw) => {
+    const { id, method, params } = JSON.parse(raw);
+    if (method === "ask_permission") asked.push(params);
+    if (userSays === "error") return ws.send(JSON.stringify({ id, error: "blocked site" }));
+    ws.send(JSON.stringify({ id, result: method === "tab_new" ? { id: 9, title: "", url: "" } : userSays }));
+  });
+  const env = { FOX_BRIDGE_PORT: port, FOX_BRIDGE_HOME: path.join(tempDir, "home"), FOX_BRIDGE_TAB: "5", FOX_BRIDGE_QUESTION: "q1" };
+  const chat = await startChat(env);
+  await waitForStatus(chat, /^Connected/);
+  const approve = async (tool, input = {}) =>
+    JSON.parse(await callText(chat, "approve", { tool_name: `mcp__fox-bridge__${tool}`, input }));
+
+  const harmless = [["status"], ["read", { mode: "text" }], ["read", { mode: "text", tabId: 5 }], ["screenshot"], ["act", { action: "scroll" }]];
+  for (const [tool, input] of harmless) assert.equal((await approve(tool, input)).behavior, "allow", tool);
+  assert.equal(asked.length, 0);
+
+  const risky = [
+    ["read", { mode: "text", tabId: 8 }], ["screenshot", { tabId: 8 }], ["navigate", { url: "example.com" }],
+    ["tabs", { action: "list" }], ["tabs", { action: "new" }], ["tabs", { action: "close", tabId: 5 }],
+    ["act", { action: "click", ref: "ref_1" }], ["act", { action: "type", text: "x" }], ["act", { action: "key", key: "Enter" }],
+    ["approve", {}], ["something_new", {}],
+  ];
+  for (const [tool, input] of risky) assert.equal((await approve(tool, input)).behavior, "deny", tool);
+  assert.deepEqual(asked.map(({ tool, input }) => [tool, input]), risky);
+  assert.ok(asked.every(({ questionId, tabId }) => questionId === "q1" && tabId === 5));
+
+  // Only a real "true" counts as Allow.
+  userSays = "yes";
+  assert.equal((await approve("navigate", { url: "example.com" })).behavior, "deny");
+  userSays = true;
+  assert.deepEqual(await approve("navigate", { url: "example.com" }), { behavior: "allow", updatedInput: { url: "example.com" } });
+  userSays = "error";
+  assert.deepEqual(await approve("navigate", { url: "bank.com" }), { behavior: "deny", message: "blocked site" });
+
+  // A tab that Claude opened itself can be read without a question.
+  userSays = true;
+  await callTool(chat, "tabs", { action: "new" });
+  asked.length = 0;
+  assert.equal((await approve("read", { mode: "text", tabId: 9 })).behavior, "allow");
+  assert.equal(asked.length, 0);
+  await chat.close();
+  ws.close();
+});
+
+test("normal chats have no approve tool", async () => {
+  assert.match(await callText(chatB, "approve", { tool_name: "x", input: {} }), /approve not found/);
 });

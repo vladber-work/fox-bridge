@@ -84,7 +84,7 @@ function copyExtension(token, port) {
     setTimeout(() => { document.title = "Popup: " + $("status").textContent + " / " + $("blocked").value; }, 300);
   }, 300);`); // the popup needs a moment to load its settings
   // Acts like a user in the side panel. After # comes a list of steps: a question to send,
-  // or STOP, or NEW. The tab title then shows all messages, and [ready] when Claude is not working.
+  // or STOP, NEW, ALLOW, DENY. The tab title then shows all messages, and [ready] when Claude is not working.
   fs.appendFileSync(path.join(dir, "panel.html"), '<script src="test-panel.js"></script>');
   fs.writeFileSync(path.join(dir, "test-panel.js"), `(async () => {
     const until = async (check) => { while (!check()) await new Promise((r) => setTimeout(r, 50)); };
@@ -98,6 +98,9 @@ function copyExtension(token, port) {
       if (step === "STOP") {
         await until(() => document.querySelector(".claude"));
         $("send").click();
+      } else if (step === "ALLOW" || step === "DENY") {
+        await until(() => document.querySelector(".permission"));
+        document.querySelector("." + step.toLowerCase()).click();
       } else if (step === "NEW") {
         await until(() => !waiting);
         $("new").click();
@@ -432,6 +435,49 @@ test("the panel shows errors, and Stop or closing it stops Claude", { timeout: 3
   const next = await usePanel(["again"]);
   assert.match(next.line, /"question":"again"/);
   await next.close();
+});
+
+test("the panel asks before Claude acts, and obeys the answer", { timeout: 30000 }, async () => {
+  const activeTab = async () => (await use("tabs", { action: "list" })).split("\n").find((l) => /^\d+ \*/.test(l));
+  const ask = (tool, args) => "use " + JSON.stringify({ tool, args });
+  await open("/form");
+  const field = await refOf("City");
+  const send = await refOf("Send");
+
+  const denied = await usePanel([ask("act", { action: "click", ref: send }), "DENY"]);
+  assert.match(denied.line, /step: Denied: Click button "Send" on localhost:\d+ \| claude: The user did not allow this/);
+  assert.match(await activeTab(), /\| Form \|/);
+  await denied.close();
+
+  // The user closes the panel instead of answering.
+  const left = await usePanel([ask("act", { action: "click", ref: send })], /permission: Claude wants to:/);
+  await left.close();
+  await sleep(500);
+  assert.match(await activeTab(), /\| Form \|/);
+
+  const allowed = await usePanel([
+    ask("act", { action: "type", ref: field, text: "Kyiv" }), "ALLOW",
+    ask("act", { action: "click", ref: send }), "ALLOW",
+  ]);
+  assert.match(allowed.line, /Allowed: Type "Kyiv" in textbox "City" on localhost/);
+  assert.match(await activeTab(), /\| Sent \| .*city=Kyiv/);
+  await allowed.close();
+});
+
+test("the permission question names the real page and tab", { timeout: 30000 }, async () => {
+  await open("/");
+  const link = await refOf("Go to second");
+  const other = Number.parseInt(await use("tabs", { action: "new", url: `http://${host}/second` }));
+  const actions = [
+    [{ tool: "act", args: { action: "click", ref: link } }, `Click link "Go to second" (http://${host}/second) on ${host}`],
+    [{ tool: "read", args: { mode: "text", tabId: other } }, `Read the tab "Second" (http://${host}/second)`],
+    [{ tool: "navigate", args: { url: "example.com" } }, "Open https://example.com in this tab"],
+    [{ tool: "tabs", args: { action: "close", tabId: other } }, `Close the tab "Second" (http://${host}/second)`],
+  ];
+  const { line, close } = await usePanel(actions.flatMap(([use]) => ["use " + JSON.stringify(use), "DENY"]));
+  for (const [, text] of actions) assert.ok(line.includes(`Denied: ${text} |`), `${text}\n${line}`);
+  await close();
+  await use("tabs", { action: "close", tabId: other });
 });
 
 // Keep this test last: it stops the server.
