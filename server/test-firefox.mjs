@@ -84,12 +84,13 @@ function copyExtension(token, port) {
     setTimeout(() => { document.title = "Popup: " + $("status").textContent + " / " + $("blocked").value; }, 300);
   }, 300);`); // the popup needs a moment to load its settings
   // Acts like a user in the side panel. After # comes a list of steps: a question to send,
-  // or STOP, NEW, ALLOW, DENY. The tab title then shows all messages, and [ready] when Claude is not working.
+  // or STOP, NEW, ALLOW, DENY, SITE (allow the whole site), HISTORY (stays there), OPEN (the newest chat), DELETE (all chats), OPUS. The tab title then shows all messages, and [ready] when Claude is not working.
   fs.appendFileSync(path.join(dir, "panel.html"), '<script src="test-panel.js"></script>');
   fs.writeFileSync(path.join(dir, "test-panel.js"), `(async () => {
     const until = async (check) => { while (!check()) await new Promise((r) => setTimeout(r, 50)); };
     setInterval(() => {
       const messages = [...document.querySelectorAll(".message")].map((m) => m.className.slice(8) + ": " + m.textContent);
+      if (!$("history").hidden) messages.unshift("HISTORY " + $("history").innerText);
       document.title = "Panel " + (finished && !waiting ? "[ready] " : "") + messages.join(" | ");
     }, 50);
     let finished = false;
@@ -98,9 +99,20 @@ function copyExtension(token, port) {
       if (step === "STOP") {
         await until(() => document.querySelector(".claude"));
         $("send").click();
-      } else if (step === "ALLOW" || step === "DENY") {
+      } else if (["ALLOW", "DENY", "SITE"].includes(step)) {
         await until(() => document.querySelector(".permission"));
         document.querySelector("." + step.toLowerCase()).click();
+      } else if (["HISTORY", "OPEN", "DELETE"].includes(step)) {
+        await until(() => !waiting);
+        await new Promise((r) => setTimeout(r, 200)); // the chat is being saved
+        $("toggle").click();
+        await until(() => !$("history").hidden);
+        if (step === "OPEN") document.querySelector("#history button").click();
+        if (step === "DELETE") $("delete").click();
+        if (step !== "HISTORY") await until(() => $("history").hidden); // a user cannot type before that
+      } else if (step === "OPUS") {
+        $("model").value = "opus";
+        $("model").dispatchEvent(new Event("change"));
       } else if (step === "NEW") {
         await until(() => !waiting);
         $("new").click();
@@ -424,6 +436,30 @@ test("New chat clears the panel and forgets the conversation", { timeout: 30000 
   await close();
 });
 
+test("chats stay in the history until the user deletes them", { timeout: 30000 }, async () => {
+  const first = await usePanel(["DELETE", "OPUS", "Old chat"]);
+  await first.close();
+
+  // A new panel continues the old chat, with the model that was chosen last.
+  const second = await usePanel(["OPEN", "Next question"]);
+  assert.match(second.line, /user: Old chat \| claude: Let me look\. \| step: Reading the page \| claude: .*\| user: Next question/);
+  const session = (line, option) => line.match(new RegExp(`"${option}","([0-9a-f-]{36})"`))[1];
+  assert.equal(session(second.line, "--resume"), session(first.line, "--session-id"));
+  assert.match(second.line.split("user: Next question")[1], /"--model","opus"/);
+  await second.close();
+
+  // Closing the panel in the middle of the first answer keeps the chat too.
+  const third = await usePanel(["hang"], /Half an ans/);
+  await third.close();
+  const list = await usePanel(["HISTORY"]);
+  assert.match(list.line, /HISTORY hang.*Old chat.*Delete all chats/s);
+  await list.close();
+
+  const empty = await usePanel(["DELETE", "HISTORY"]);
+  assert.match(empty.line, /HISTORY No chats yet/);
+  await empty.close();
+});
+
 test("the panel shows errors, and Stop or closing it stops Claude", { timeout: 30000 }, async () => {
   const { line, close } = await usePanel(["crash", "hang", "STOP"]);
   assert.match(line, /user: crash \| error: Claude stopped without an answer .*\| user: hang \| claude: Half an ans \| note: Stopped\./);
@@ -462,6 +498,32 @@ test("the panel asks before Claude acts, and obeys the answer", { timeout: 30000
   assert.match(allowed.line, /Allowed: Type "Kyiv" in textbox "City" on localhost/);
   assert.match(await activeTab(), /\| Sent \| .*city=Kyiv/);
   await allowed.close();
+});
+
+test("the user can allow one whole site until another chat starts", { timeout: 30000 }, async () => {
+  const ask = (tool, args) => "use " + JSON.stringify({ tool, args });
+  const otherSite = `http://${host.replace("localhost", "127.0.0.1")}/second`;
+  await open("/form");
+  const type = ask("act", { action: "type", ref: await refOf("City"), text: "Kyiv" });
+  const click = ask("act", { action: "click", ref: await refOf("Send") });
+  const { line, close } = await usePanel([
+    type, "SITE", click, ask("navigate", { url: `http://${host}/form` }),
+    ask("navigate", { url: otherSite }), "DENY", ask("navigate", { url: "back" }), "DENY",
+  ]);
+  assert.match(line, /Allowed: Type "Kyiv".*Allowed on this site: Click button "Send".*Allowed on this site: Open http/);
+  assert.ok(line.includes(`Denied: Open ${otherSite} in this tab`), line);
+  assert.match(line, /Denied: Go back/);
+  await close();
+
+  const key = ask("act", { action: "key", key: "Tab" });
+  const next = await usePanel([key, "SITE", "NEW", key, "DENY"]);
+  assert.match(next.line, /Denied: Press Tab/);
+  await next.close();
+
+  // Closing a tab cannot be allowed for a whole site.
+  const tabId = Number.parseInt((await use("tabs", { action: "list" })).split("\n").find((l) => /^\d+ \*/.test(l)));
+  const closing = await usePanel([ask("tabs", { action: "close", tabId })], /AllowDeny(?!Allow)/);
+  await closing.close();
 });
 
 test("the permission question names the real page and tab", { timeout: 30000 }, async () => {

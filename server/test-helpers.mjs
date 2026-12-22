@@ -35,6 +35,7 @@ export const closeChats = () => Promise.all(chats.map((chat) => chat.close()));
 
 // Stands in for the real claude program, so the tests cost nothing and need no login.
 // Answers in pieces with what it received. "crash" and "hang" make it fail in these ways.
+// "forgotten" acts as if the conversation was deleted.
 // "use {tool, args}" asks for permission and then uses the tool, like Claude does.
 export function writeFakeClaude(file) {
   const sdk = (name) => JSON.stringify(import.meta.resolve(`@modelcontextprotocol/sdk/client/${name}.js`));
@@ -44,6 +45,10 @@ export function writeFakeClaude(file) {
     const print = (msg) => console.log(JSON.stringify(msg));
     const say = (text) => print({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text } } });
     if (question === "crash") process.exit(3);
+    if (question === "forgotten") {
+      print({ type: "result", subtype: "error_during_execution", is_error: true, errors: ["No conversation found with session ID: x"] });
+      process.exit(1);
+    }
     print({ type: "system", subtype: "init" });
     if (question === "hang") {
       say("Half an ans");

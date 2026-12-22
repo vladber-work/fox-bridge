@@ -36,21 +36,28 @@ function addText(text) {
   if (atEnd) list.scrollTop = list.scrollHeight;
 }
 
-// Shows what Claude wants to do, with Allow and Deny. No button gets the focus,
+// Shows what Claude wants to do and the buttons to decide. No button gets the focus,
 // so an Enter that was meant for the text field cannot allow anything.
-function addPermission({ permissionId, text }) {
+function addPermission({ permissionId, text, site }) {
   const card = addMessage(`Claude wants to:\n${text}`, "permission");
   card.dataset.action = text;
   const buttons = document.createElement("div");
-  for (const [label, allow] of [["Allow", true], ["Deny", false]]) {
+  const addButton = (label, cls, answer) => {
     const button = document.createElement("button");
     button.textContent = label;
-    button.className = label.toLowerCase();
+    button.className = cls;
     button.addEventListener("click", () => {
-      port.postMessage({ type: "permissionAnswer", permissionId, allow });
-      closePermission(card, allow ? "Allowed" : "Denied");
+      port.postMessage({ type: "permissionAnswer", permissionId, ...answer });
+      closePermission(card, answer.allow ? "Allowed" : "Denied");
     });
     buttons.append(button);
+    return button;
+  };
+  addButton("Allow", "allow", { allow: true });
+  addButton("Deny", "deny", { allow: false });
+  if (site) {
+    addButton(`Allow on ${site}`, "site", { allow: true, wholeSite: true }).title =
+      "Claude can click, type and send on this site without asking, until you start another chat or close the panel";
   }
   card.append(buttons);
   card.scrollIntoView({ block: "nearest" });
@@ -68,12 +75,13 @@ function finish(text, cls) {
   answer = null;
   if (text) addMessage(text, cls);
   updateButtons();
+  saveChat();
 }
 
 function updateButtons() {
   $("send").textContent = waiting ? "Stop" : "Send";
   $("send").disabled = !connected;
-  $("new").disabled = Boolean(waiting);
+  $("new").disabled = $("toggle").disabled = Boolean(waiting);
 }
 
 function showStatus({ state, chat: serverHasChat }) {
@@ -84,6 +92,72 @@ function showStatus({ state, chat: serverHasChat }) {
   if (!connected && waiting) finish("The connection was lost before Claude answered.", "error");
   updateButtons();
 }
+
+// ---------- History ----------
+
+// Firefox keeps the text of the last chats, one storage entry per chat, so panels
+// in two windows do not overwrite each other. Claude keeps its own copy, which it
+// needs to continue the conversation.
+const CHAT_PREFIX = "chat:";
+const MAX_CHATS = 20;
+
+async function savedChats() {
+  const all = await browser.storage.local.get(null);
+  const chats = Object.keys(all).filter((key) => key.startsWith(CHAT_PREFIX)).map((key) => all[key]);
+  return chats.sort((a, b) => b.time - a.time);
+}
+
+async function saveChat() {
+  if (browser.extension.inIncognitoContext) return; // private windows leave no traces
+  const messages = [...document.querySelectorAll(".message:not(.note, .permission)")]
+    .map((element) => ({ text: element.textContent, cls: element.className.replace("message ", "") }));
+  if (!messages.length) return;
+  await browser.storage.local.set({ [CHAT_PREFIX + chat.sessionId]: { ...chat, time: Date.now(), messages } });
+  const old = (await savedChats()).slice(MAX_CHATS);
+  await browser.storage.local.remove(old.map(({ sessionId }) => CHAT_PREFIX + sessionId));
+}
+
+function openChat({ sessionId, resume, messages }) {
+  chat = { sessionId, resume };
+  $("messages").textContent = "";
+  showHistory(false);
+  for (const { text, cls } of messages) addMessage(text, cls);
+  $("question").focus();
+}
+
+function showHistory(visible) {
+  $("history").hidden = !visible;
+  $("messages").hidden = $("form").hidden = visible;
+  $("toggle").textContent = visible ? "Back" : "History";
+}
+
+function addHistoryButton(label, onClick) {
+  const button = document.createElement("button");
+  button.textContent = label;
+  button.addEventListener("click", onClick);
+  $("history").append(button);
+  return button;
+}
+
+async function listHistory() {
+  const chats = await savedChats();
+  $("history").textContent = chats.length ? "" : "No chats yet.";
+  for (const saved of chats) {
+    const date = document.createElement("small");
+    date.textContent = new Date(saved.time).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+    addHistoryButton(saved.messages[0].text, () => openChat(saved)).append(date);
+  }
+  if (!chats.length) return;
+  addHistoryButton("Delete all chats from Firefox", async () => {
+    await browser.storage.local.remove(chats.map(({ sessionId }) => CHAT_PREFIX + sessionId));
+    openChat({ ...newChat(), messages: [] });
+  }).id = "delete";
+}
+
+$("toggle").addEventListener("click", async () => {
+  if ($("history").hidden) await listHistory();
+  showHistory($("history").hidden);
+});
 
 // ---------- Questions and answers ----------
 
@@ -98,12 +172,16 @@ async function ask() {
   updateButtons();
   // Remember the tab now: the user may switch to another one while Claude works.
   const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
-  port.postMessage({ type: "chat", id, text, tabId: tab.id, ...chat });
+  port.postMessage({ type: "chat", id, text, tabId: tab.id, model: $("model").value, ...chat });
+  saveChat();
 }
 
 port.onMessage.addListener((msg) => {
   if (msg.id !== waiting?.id) return;
-  if (msg.event === "started") chat.resume = true;
+  if (msg.event === "started") {
+    chat.resume = true;
+    saveChat(); // the user may close the panel before the answer ends
+  }
   if (msg.event === "text") addText(msg.text);
   if (msg.event === "step") {
     answer = null; // the text after this step is a new piece
@@ -130,10 +208,11 @@ $("send").addEventListener("click", (event) => {
 });
 
 $("new").addEventListener("click", () => {
-  chat = newChat();
-  $("messages").textContent = "";
-  $("question").focus();
+  openChat({ ...newChat(), messages: [] });
 });
+
+$("model").addEventListener("change", () => browser.storage.local.set({ model: $("model").value }));
+browser.storage.local.get({ model: "sonnet" }).then(({ model }) => { $("model").value = model; });
 
 $("question").addEventListener("keydown", (event) => {
   // isComposing: Enter that only confirms a word in Chinese or Japanese input.

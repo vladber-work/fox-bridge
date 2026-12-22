@@ -264,7 +264,7 @@ function askFromPanel(ws, id, text, more = {}) {
     events.push(msg);
     if (["done", "stopped", "error"].includes(msg.event)) resolve(events);
   }));
-  ws.send(JSON.stringify({ type: "chat", id, text, sessionId: SESSION, resume: false, tabId: 5, ...more }));
+  ws.send(JSON.stringify({ type: "chat", id, text, sessionId: SESSION, resume: false, tabId: 5, model: "sonnet", ...more }));
   return { events, finished };
 }
 const textOf = (events) => events.filter((e) => e.event === "text").map((e) => e.text).join("");
@@ -291,8 +291,12 @@ test("answers the side panel in pieces and allows no tool in advance", { timeout
 
   const [crashed] = await askFromPanel(ws, "b", "crash").finished;
   assert.match(crashed.text, /without an answer \(code 3\)/);
-  const [refused] = await askFromPanel(ws, "c", "hi", { sessionId: "--dangerously-skip-permissions" }).finished;
-  assert.match(refused.text, /Wrong question format/);
+  const [forgotten] = (await askFromPanel(ws, "c", "forgotten").finished).slice(-1);
+  assert.match(forgotten.text, /no longer has this conversation/);
+  for (const wrong of [{ sessionId: "--dangerously-skip-permissions" }, { model: "--dangerously-skip-permissions" }, { tabId: "5" }]) {
+    const [refused] = await askFromPanel(ws, "d", "hi", wrong).finished;
+    assert.match(refused.text, /Wrong question format/);
+  }
   ws.close();
   await waitForStatus(chatB, /^Waiting/);
 });

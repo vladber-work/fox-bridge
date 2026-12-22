@@ -101,7 +101,7 @@ async function connect() {
       return setState("connected");
     }
     if (msg.type === "chatEvent") {
-      questions.get(msg.id)?.postMessage(msg);
+      questions.get(msg.id)?.port.postMessage(msg);
       if (["done", "stopped", "error"].includes(msg.event)) forgetQuestion(msg.id);
       return;
     }
@@ -129,7 +129,10 @@ async function connect() {
   };
 }
 
-browser.storage.onChanged.addListener(() => connect());
+// The side panel keeps its chats in the same storage. They must not restart the connection.
+browser.storage.onChanged.addListener((changes) => {
+  if (["enabled", "token", "port", "blockedSites"].some((name) => name in changes)) connect();
+});
 
 browser.runtime.onMessage.addListener((msg) => {
   if (msg && msg.type === "getStatus") return getManaged().then((m) => ({ ...getStatus(), managed: Boolean(m.token) }));
@@ -140,7 +143,7 @@ browser.runtime.onMessage.addListener((msg) => {
 
 const questions = new Map(); // question id -> the panel that waits for the answer
 
-const permissions = new Map(); // permission id -> { questionId, resolve }
+const permissions = new Map(); // permission id -> { questionId, site, resolve }
 
 function forgetQuestion(id) {
   questions.delete(id);
@@ -151,16 +154,38 @@ function forgetQuestion(id) {
   }
 }
 
-// Shows Allow and Deny in the panel and waits for the click.
+// Shows the buttons in the panel and waits for the click, unless the user has
+// already allowed everything on this site.
 async function askPermission({ questionId, tool, input, tabId }) {
   const text = await describeAction(tool, input, tabId);
-  const port = questions.get(questionId);
-  if (!port) throw new Error("The side panel is closed, so the user cannot allow this.");
+  const site = await siteOfAction(tool, input, tabId);
+  const panel = questions.get(questionId);
+  if (!panel) throw new Error("The side panel is closed, so the user cannot allow this.");
+  if (site && panel.sites.has(site)) {
+    panel.port.postMessage({ id: questionId, event: "step", text: `Allowed on this site: ${text}` });
+    return true;
+  }
   const permissionId = crypto.randomUUID();
   return new Promise((resolve) => {
-    permissions.set(permissionId, { questionId, resolve });
-    port.postMessage({ id: questionId, event: "permission", permissionId, text });
+    permissions.set(permissionId, { questionId, site, resolve });
+    panel.port.postMessage({ id: questionId, event: "permission", permissionId, text, site: site && new URL(site).host });
   });
+}
+
+// The site that the user can allow as a whole, or null if this action always needs a question:
+// the tab list, closing and switching tabs, and "back", which can lead to any site.
+async function siteOfAction(tool, { action, url, tabId }, panelTab) {
+  let address;
+  if (tool === "navigate" || (tool === "tabs" && action === "new")) {
+    if (!url || url === "back" || url === "forward") return null;
+    address = normalizeUrl(url);
+  } else if (tool === "tabs") {
+    return null;
+  } else {
+    address = (await resolveTab(tabId ?? panelTab)).url;
+  }
+  const { protocol, origin } = new URL(address);
+  return protocol === "https:" || protocol === "http:" ? origin : null;
 }
 
 // Tells the user what will happen. Names and addresses come from Firefox and
@@ -192,20 +217,27 @@ async function describeAction(tool, input, panelTab) {
 
 // Every window has its own panel. A panel keeps a port open while it is visible.
 browser.runtime.onConnect.addListener((port) => {
+  const panel = { port, sessionId: null, sites: new Set() }; // sites: allowed until another chat starts
   const send = (msg) => { if (state === "connected") ws.send(JSON.stringify(msg)); };
   port.onMessage.addListener((msg) => {
     if (msg.type === "permissionAnswer") {
-      permissions.get(msg.permissionId)?.resolve(msg.allow === true);
+      const permission = permissions.get(msg.permissionId);
+      if (msg.wholeSite && permission?.site) panel.sites.add(permission.site);
+      permission?.resolve(msg.allow === true);
       permissions.delete(msg.permissionId);
       return;
     }
-    if (msg.type === "chat") questions.set(msg.id, port);
+    if (msg.type === "chat") {
+      if (msg.sessionId !== panel.sessionId) panel.sites.clear();
+      panel.sessionId = msg.sessionId;
+      questions.set(msg.id, panel);
+    }
     send(msg); // chat or chatStop
   });
   // The user closed the panel, so nobody needs the answer.
   port.onDisconnect.addListener(() => {
     for (const [id, owner] of questions) {
-      if (owner !== port) continue;
+      if (owner !== panel) continue;
       forgetQuestion(id);
       send({ type: "chatStop", id });
     }
