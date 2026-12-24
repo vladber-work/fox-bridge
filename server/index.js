@@ -396,20 +396,21 @@ mcp.registerTool("navigate", {
 }, run(async (args) => text(tabLine(await call("navigate", args)))));
 
 mcp.registerTool("read", {
-  description: "Read a page. text: visible text. elements: scroll areas, links, buttons, fields with refs. find: elements matching query.",
+  description: "Read a page. text: visible text. elements: scroll areas, links, buttons, fields with refs. find: elements matching query, at once or within wait seconds.",
   inputSchema: {
     mode: z.enum(["text", "elements", "find"]),
     query: z.string().optional().describe("For find."),
-    offset: z.number().int().optional().describe("For text: start from this character."),
+    offset: z.number().int().optional().describe("For text: start from this character. For elements: from this element."),
+    wait: z.number().min(0).max(15).optional().describe("For find: seconds to wait until something matches."),
     tabId,
   },
   annotations: READ_ONLY,
-}, run(async ({ mode, query, offset = 0, tabId }) => {
+}, run(async ({ mode, query, offset = 0, wait, tabId }) => {
   if (mode === "find") {
     if (!query) throw new Error("query is needed for find");
-    return text(await call("find", { query, tabId }));
+    return text(await call("find", { query, wait, tabId }));
   }
-  if (mode === "elements") return text(await call("read_page", { max_items: ELEMENT_LIMIT, tabId }));
+  if (mode === "elements") return text(await call("read_page", { max_items: ELEMENT_LIMIT, offset, tabId }));
   // Ask for one extra character to know if more text follows.
   const full = await call("get_page_text", { max_chars: offset + TEXT_LIMIT + 1, tabId });
   const [head, ...rest] = full.split("\n\n");
@@ -420,7 +421,7 @@ mcp.registerTool("read", {
 }));
 
 mcp.registerTool("act", {
-  description: "Do something on a page: click (ref or x,y), type (into ref, x,y or focused field; picks dropdown options; no password fields), key (e.g. Enter, Escape, Tab; ref or x,y focuses that element first), scroll (the page, or with ref or x,y the box at that place; ref without direction only brings it into view).",
+  description: "Do something on a page and learn if the address changed or a tab opened: click (ref or x,y), type (into ref, x,y or focused field; picks dropdown options; no password fields), key (e.g. Enter, Escape, Tab; ref or x,y focuses that element first), scroll (the page, or with ref or x,y the box at that place; ref without direction only brings it into view).",
   inputSchema: {
     action: z.enum(["click", "type", "key", "scroll"]),
     ref: z.string().optional().describe('Element ref from read, e.g. "ref_12".'),

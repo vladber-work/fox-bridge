@@ -330,21 +330,78 @@ async function inPage(tabId, method, params) {
   } catch (err) {
     throw new Error(`Firefox does not allow extensions on this page (${tab.url}). ${err.message}`);
   }
-  const reply = await browser.tabs.sendMessage(tab.id, { foxBridge: true, method, params, host: new URL(tab.url).host });
-  if (reply && reply.error) throw new Error(reply.error);
-  if (ACTIONS.has(method)) await settle(tab.id);
-  return reply && reply.result;
+  const send = async () => {
+    const reply = await browser.tabs.sendMessage(tab.id, { foxBridge: true, method, params, host: new URL(tab.url).host });
+    if (reply && reply.error) throw new Error(reply.error);
+    return reply && reply.result;
+  };
+  return ACTIONS.has(method) ? withOutcome(tab, send) : send();
 }
 
 // Commands that may change the page. After them, give the page a moment
 // and wait for a new page to load if the action started one.
 const ACTIONS = new Set(["click", "type", "press_key"]);
 const SETTLE_MS = 400;
+const FIND_AGAIN_MS = 250;
 
 async function settle(tabId) {
   await new Promise((r) => setTimeout(r, SETTLE_MS));
   const tab = await browser.tabs.get(tabId).catch(() => null); // the action may have closed the tab
   if (tab && tab.status === "loading") await waitForLoad(tabId);
+}
+
+// Does an action and adds to its answer where it led, so Claude does not have to look:
+// another address, a new tab, or a closed tab.
+async function withOutcome(before, action) {
+  const opened = [];
+  const onCreated = (tab) => { if (tab.openerTabId === before.id) opened.push(tab.id); };
+  // Firefox shows the new tab. If Claude works in the background, go back to the user's tab.
+  const onActivated = ({ tabId, previousTabId }) => {
+    if (!opened.includes(tabId) || !previousTabId || previousTabId === before.id) return;
+    browser.tabs.update(previousTabId, { active: true }).catch(() => {}); // the user may have closed it
+  };
+  browser.tabs.onCreated.addListener(onCreated);
+  browser.tabs.onActivated.addListener(onActivated);
+  let answer;
+  try {
+    answer = await action();
+    await settle(before.id);
+  } finally {
+    browser.tabs.onCreated.removeListener(onCreated);
+    browser.tabs.onActivated.removeListener(onActivated);
+  }
+  const lines = [answer];
+  const place = (tab) => { const { title, url } = tabInfo(tab); return `${title} | ${url}`; };
+  const after = await browser.tabs.get(before.id).catch(() => null);
+  if (!after) lines.push("The tab is closed.");
+  else if (after.url !== before.url) lines.push(`The tab is now at: ${place(after)}`);
+  for (const id of opened) {
+    let tab = await browser.tabs.get(id).catch(() => null);
+    if (tab?.status === "loading") {
+      await waitForLoad(id);
+      tab = await browser.tabs.get(id).catch(() => null);
+    }
+    if (tab) lines.push(`Opened a new tab: ${id} | ${place(tab)}`);
+  }
+  return lines.join("\n");
+}
+
+// Looks for elements, if asked again and again until something appears.
+// The search runs from here because the page may change to another one meanwhile.
+async function find({ tabId, query, wait = 0 }) {
+  const { id } = await resolveTab(tabId); // the user may switch tabs while we wait
+  const deadline = Date.now() + wait * 1000;
+  while (true) {
+    let answer, problem;
+    try { answer = await inPage(id, "find", { query, wait }); } catch (err) { problem = err; }
+    if (answer?.found) return answer.text;
+    if (Date.now() >= deadline) {
+      if (problem) throw problem;
+      return answer.text;
+    }
+    await new Promise((r) => setTimeout(r, FIND_AGAIN_MS));
+    await resolveTab(id); // stop at once if the tab is closed or shows a blocked site
+  }
 }
 
 async function runCommand(method, p) {
@@ -392,12 +449,13 @@ async function runCommand(method, p) {
     }
     case "get_page_text":
     case "read_page":
-    case "find":
     case "click":
     case "type":
     case "press_key":
     case "scroll":
       return inPage(p.tabId, method, p);
+    case "find":
+      return find(p);
     case "ask_permission":
       return askPermission(p);
     default:

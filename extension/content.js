@@ -122,17 +122,18 @@ if (!window.__foxBridge) {
     return `Page: ${document.title}\nURL: ${location.href}\n`;
   }
 
-  function readPage({ max_items = 300 }) {
+  function readPage({ max_items = 300, offset = 0 }) {
     const els = [...document.querySelectorAll(INTERACTIVE + ",h1,h2,h3")].filter(isVisible);
     const lines = [
-      ...scrollAreas().map((el) => `${refFor(el)} scroll area ${JSON.stringify(nameOf(el))}`),
-      ...els.slice(0, max_items).map(describe),
+      ...(offset ? [] : scrollAreas()).map((el) => `${refFor(el)} scroll area ${JSON.stringify(nameOf(el))}`),
+      ...els.slice(offset, offset + max_items).map(describe),
     ];
-    const more = els.length > max_items ? `\n... and ${els.length - max_items} more. Use find to narrow down.` : "";
+    const next = offset + max_items;
+    const more = els.length > next ? `\n[more: offset=${next} of ${els.length}]` : "";
     return header() + lines.join("\n") + more;
   }
 
-  function find({ query }) {
+  function find({ query, wait }) {
     const q = query.toLowerCase();
     const matches = (el) => `${roleOf(el)} ${nameOf(el)} ${el.getAttribute("placeholder") || ""}`.toLowerCase().includes(q);
     let found = [...document.querySelectorAll(INTERACTIVE)].filter((el) => isVisible(el) && matches(el));
@@ -142,8 +143,8 @@ if (!window.__foxBridge) {
         (el) => el.children.length === 0 && isVisible(el) && clean(el.innerText, 500).toLowerCase().includes(q)
       );
     }
-    if (found.length === 0) return header() + `Nothing matches "${query}".`;
-    return header() + found.slice(0, 20).map(describe).join("\n");
+    const text = found.slice(0, 20).map(describe).join("\n") || `Nothing matches "${query}"${wait ? ` after ${wait} s` : ""}.`;
+    return { found: found.length > 0, text: header() + text };
   }
 
   function getPageText({ max_chars = 50000 }) {

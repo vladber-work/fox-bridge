@@ -67,6 +67,14 @@ const PAGES = {
     <label style="position: relative; display: block"><input type="checkbox" onchange="document.title = 'agreed'">
       <span style="position: absolute; inset: 0; background: white">I agree</span></label>
     <p style="width: 260px; font: 16px monospace">Some words here <a href="#wrapped">a wrapped link</a> <a href="#other">and other words</a></p>`,
+  "/links": `<title>Links</title><a href="/second">Same tab</a> <a href="/second" target="_blank">Other tab</a>
+    <button onclick="history.pushState(null, '', '/step-two'); document.title = 'Step two'">Next step</button><button>Nothing</button>
+    <button onclick="window.close()">Close this tab</button>`,
+  // The answer of the site comes late: on the same page, or on the next one.
+  "/slow": `<title>Slow</title><h1>Loading</h1><script>
+    setTimeout(() => document.body.insertAdjacentHTML("beforeend", "<p>Order sent</p><button>Track order</button>"), 1500);</script>`,
+  "/slow-next": `<title>Slow next</title><h1>Paying</h1><script>setTimeout(() => { location.href = "/paid"; }, 1200);</script>`,
+  "/many": `<title>Many</title>${Array.from({ length: 230 }, (_, i) => `<button>Item ${i + 1}</button> `).join("")}`,
   "/feed": "<title>Feed</title><nav>Menu</nav><article>First post<article>A comment</article></article><article>Second post</article>",
   "/post": "<title>Post</title><nav>Menu</nav><article>Only post<article>A comment</article></article>",
 };
@@ -75,7 +83,7 @@ function startSite() {
   site = http.createServer((req, res) => {
     const [name, query] = req.url.split("?");
     if (name === "/redirect") return res.writeHead(302, { location: decodeURIComponent(query) }).end();
-    const page = PAGES[name];
+    const page = name === "/leads-to" ? `<title>Leads to</title><button onclick="location.href = decodeURIComponent(location.search.slice(1))">Go</button>` : PAGES[name];
     res.writeHead(page ? 200 : 404, { "content-type": "text/html; charset=utf-8" });
     res.end(`<!doctype html>${page || "not found"}`);
   });
@@ -443,6 +451,59 @@ test("reads all articles of a feed, but only the article of a post", async () =>
   assert.doesNotMatch(await use("read", { mode: "text" }), /Menu/);
 });
 
+test("says where an action led", async () => {
+  const click = async (name) => use("act", { action: "click", ref: await refOf(name) });
+  await open("/links");
+  assert.match(await click("Same tab"), /The tab is now at: Second \| http:\S+\/second$/);
+  await open("/links");
+  assert.match(await click("Next step"), /The tab is now at: Step two \| http:\S+\/step-two$/);
+  await open("/links");
+  assert.doesNotMatch(await click("Nothing"), /now at|new tab/);
+
+  const answer = await click("Other tab");
+  const id = Number(answer.match(/Opened a new tab: (\d+) \| Second \| http:\S+\/second$/)?.[1]);
+  assert.ok(id, answer);
+  await use("tabs", { action: "close", tabId: id });
+
+  await open("/two-forms");
+  assert.match(await use("act", { action: "key", key: "Enter", ref: await refOf("Search") }), /now at: Sent \|/);
+
+  const tabId = Number.parseInt(await use("tabs", { action: "new", url: `http://${host}/links` }));
+  const found = await use("read", { mode: "find", query: "Close this", tabId });
+  assert.match(await use("act", { action: "click", ref: found.match(/ref_\d+/)[0], tabId }), /The tab is closed/);
+});
+
+test("a new tab that Claude opens with a click does not take the user away", async () => {
+  await open("/");
+  const tabId = Number.parseInt(await use("tabs", { action: "new", url: `http://${host}/links` }));
+  const found = await use("read", { mode: "find", query: "Other tab", tabId });
+  const answer = await use("act", { action: "click", ref: found.match(/ref_\d+/)[0], tabId });
+  const newTab = Number(answer.match(/Opened a new tab: (\d+)/)[1]);
+  assert.match(await use("tabs", { action: "list", query: "Start" }), /\*/); // still the active tab
+  await use("tabs", { action: "close", tabId: newTab });
+  await use("tabs", { action: "close", tabId });
+});
+
+test("waits until something appears, also on the next page", async () => {
+  await open("/slow");
+  assert.match(await use("read", { mode: "find", query: "Track order" }), /Nothing matches/);
+  assert.match(await use("read", { mode: "find", query: "Track order", wait: 10 }), /ref_\d+ button "Track order"/);
+  await open("/slow-next");
+  assert.match(await use("read", { mode: "find", query: "Paid", wait: 10 }), /URL: \S+\/paid\n/);
+
+  const started = Date.now();
+  assert.match(await use("read", { mode: "find", query: "Never here", wait: 1 }), /Nothing matches "Never here" after 1 s/);
+  assert.ok(Date.now() - started < 3000);
+});
+
+test("reads a long list of elements in parts", async () => {
+  await open("/many");
+  const first = await use("read", { mode: "elements" });
+  assert.match(first, /"Item 100"\n\[more: offset=100 of 230\]$/);
+  assert.doesNotMatch(first, /"Item 101"/);
+  assert.match(await use("read", { mode: "elements", offset: 200 }), /\nref_\d+ button "Item 201"[^]*"Item 230"$/);
+});
+
 test("does not wait for pages that load at once", async () => {
   await open("/");
   const started = Date.now();
@@ -501,6 +562,12 @@ test("blocks the sites from the popup, with their subdomains", async () => {
   // A page on another site that leads to the blocked site.
   await open(`/redirect?${encodeURIComponent(secret("private.localhost"))}`);
   assert.match(await callText(chat, "read", { mode: "text" }), /user blocked this site/);
+
+  // A click may lead there too. The answer must not show the title or the address.
+  const leads = `http://${host}/leads-to?${encodeURIComponent(secret("private.localhost"))}`;
+  const tabId = Number.parseInt(await use("tabs", { action: "new", url: leads }));
+  const answer = await use("act", { action: "click", x: 20, y: 20, tabId });
+  assert.match(answer, /The tab is now at: \(blocked site\) \| $/);
 
   // Other sites still work, also if the name only looks similar.
   await use("tabs", { action: "new", url: secret("notprivate.localhost") });
