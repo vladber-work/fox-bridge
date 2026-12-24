@@ -44,6 +44,31 @@ const PAGES = {
     <a href="/second"><svg width="100" height="100"><rect width="100" height="100"/></svg></a>`,
   "/sleeps": "<title>Sleeps</title><h1>Awake again</h1>",
   "/closes": "<title>Closes</title><button onclick='window.close()'>Close me</button>",
+  // A long page with a box that scrolls on its own.
+  "/box": `<title>Box</title><style>body { margin: 0; height: 5000px; scroll-behavior: smooth }</style>
+    <div id="box" aria-label="Terms" style="height: 200px; overflow: auto; scroll-behavior: smooth">
+      <p style="height: 900px">Rules</p><button>Accept</button></div>
+    <script>setInterval(() => { document.title = "page " + Math.round(scrollY) + " box " + Math.round(box.scrollTop); }, 20);</script>`,
+  // Like many web apps and open dialogs: the page itself does not scroll.
+  "/app": `<title>App</title><style>body { margin: 0; height: 3000px; overflow: hidden }</style>
+    <div style="height: 50px; overflow: auto"><p style="height: 400px">Small</p></div>
+    <div id="box" style="height: 300px; overflow: auto"><p style="height: 900px">Messages</p></div>
+    <script>setInterval(() => { document.title = "page " + Math.round(scrollY) + " box " + Math.round(box.scrollTop); }, 20);</script>`,
+  "/frame": `<title>Frame</title><style>body { margin: 0 }</style><iframe src="/long" width="300" height="200"></iframe>`,
+  "/two-forms": `<title>Two forms</title><style>body { margin: 0 }</style>
+    <form action="/sent"><input name="search" aria-label="Search" style="display: block; width: 200px; height: 40px; box-sizing: border-box"></form>
+    <form action="/paid"><input name="card" aria-label="Card" autofocus></form><h2>Plain</h2>`,
+  "/paid": "<title>Paid</title><h1>Paid</h1>",
+  "/covered": `<title>Covered</title><style>body { margin: 0 }</style>
+    <button onclick="document.title = 'bought'">Buy</button>
+    <div id="cookies" style="position: fixed; inset: 0; background: white">
+      <button style="margin-top: 100px" onclick="cookies.remove()">Accept cookies</button></div>`,
+  "/clickable": `<title>Clickable</title><button disabled onclick="document.title = 'sent'">Send order</button>
+    <label style="position: relative; display: block"><input type="checkbox" onchange="document.title = 'agreed'">
+      <span style="position: absolute; inset: 0; background: white">I agree</span></label>
+    <p style="width: 260px; font: 16px monospace">Some words here <a href="#wrapped">a wrapped link</a> <a href="#other">and other words</a></p>`,
+  "/feed": "<title>Feed</title><nav>Menu</nav><article>First post<article>A comment</article></article><article>Second post</article>",
+  "/post": "<title>Post</title><nav>Menu</nav><article>Only post<article>A comment</article></article>",
 };
 
 function startSite() {
@@ -327,6 +352,95 @@ test("a click that closes its own tab is not an error", async () => {
   const found = await use("read", { mode: "find", query: "Close me", tabId });
   await use("act", { action: "click", ref: found.match(/ref_\d+/)[0], tabId });
   assert.equal(await use("tabs", { action: "list", query: "Closes" }), "No tabs match.");
+});
+
+// The scroll pages show their real positions in the title a moment later.
+async function scrollState() {
+  await sleep(100);
+  return title();
+}
+
+test("scrolls a box inside the page", async () => {
+  await open("/box");
+  const terms = (await use("read", { mode: "elements" })).match(/(ref_\d+) scroll area "Terms"/)[1];
+
+  // By coordinates, like a mouse wheel over the box.
+  assert.match(await use("act", { action: "scroll", direction: "down", x: 50, y: 50 }), /y=160 of \d+/);
+  assert.equal(await scrollState(), "page 0 box 160");
+  // By the ref of the box itself, or of something inside it.
+  await use("act", { action: "scroll", direction: "up", ref: terms });
+  assert.equal(await scrollState(), "page 0 box 0");
+  assert.match(await use("act", { action: "scroll", direction: "down", amount: 50, ref: await refOf("Accept") }), /the end/);
+  assert.match(await use("act", { action: "scroll", direction: "down", x: 50, y: 50 }), /Cannot scroll down/);
+  assert.match(await scrollState(), /^page 0 box [1-9]/);
+
+  // Without a place the page moves, and the answer already has the new position.
+  const answer = await use("act", { action: "scroll", direction: "down" });
+  const y = answer.match(/y=(\d+)/)[1];
+  assert.notEqual(y, "0");
+  assert.match(await scrollState(), new RegExp(`^page ${y} box`));
+});
+
+test("a ref without a direction is only brought into view", async () => {
+  await open("/box");
+  assert.match(await use("act", { action: "scroll", ref: await refOf("Accept") }), /Scrolled to ref_/);
+  assert.match(await scrollState(), /box [1-9]/);
+});
+
+test("scrolls the biggest box when the page itself does not scroll", async () => {
+  await open("/app");
+  await use("act", { action: "scroll", direction: "down" });
+  assert.equal(await scrollState(), "page 0 box 240");
+});
+
+test("says that it cannot scroll inside a frame", async () => {
+  await open("/frame");
+  assert.match(await callText(chat, "act", { action: "scroll", direction: "down", x: 50, y: 50 }), /frame/);
+});
+
+test("sends keys and text to the chosen element, not to the focused one", async () => {
+  await open("/two-forms");
+  await use("act", { action: "key", key: "Enter", ref: await refOf("Search") });
+  assert.equal(await title(), "Sent");
+
+  await open("/two-forms");
+  await use("act", { action: "type", text: "fox", x: 20, y: 20 });
+  await use("act", { action: "key", key: "Enter", x: 20, y: 20 });
+  assert.match(await use("read", { mode: "text" }), /sent\?search=fox/);
+
+  // Not a field: no key goes anywhere.
+  await open("/two-forms");
+  const heading = (await use("read", { mode: "elements" })).match(/(ref_\d+) heading/)[1];
+  assert.match(await callText(chat, "act", { action: "key", key: "Enter", ref: heading }), /cannot take keys/);
+  assert.equal(await title(), "Two forms");
+});
+
+test("does not click through something that covers the element", async () => {
+  await open("/covered");
+  const buy = await refOf("Buy");
+  const answer = await callText(chat, "act", { action: "click", ref: buy });
+  assert.match(answer, /covered by/);
+  assert.equal(await title(), "Covered");
+  await use("act", { action: "click", ref: await refOf("Accept cookies") });
+  await use("act", { action: "click", ref: buy });
+  assert.equal(await title(), "bought");
+});
+
+test("reports a disabled button and still clicks labels and wrapped links", async () => {
+  await open("/clickable");
+  assert.match(await callText(chat, "act", { action: "click", ref: await refOf("Send order") }), /is disabled/);
+  assert.equal(await title(), "Clickable");
+  await use("act", { action: "click", ref: (await use("read", { mode: "elements" })).match(/(ref_\d+) checkbox/)[1] });
+  assert.equal(await title(), "agreed");
+  await use("act", { action: "click", ref: await refOf("a wrapped link") });
+  assert.match(await use("read", { mode: "text" }), /#wrapped/);
+});
+
+test("reads all articles of a feed, but only the article of a post", async () => {
+  await open("/feed");
+  assert.match(await use("read", { mode: "text" }), /First post[^]*Second post/);
+  await open("/post");
+  assert.doesNotMatch(await use("read", { mode: "text" }), /Menu/);
 });
 
 test("does not wait for pages that load at once", async () => {
