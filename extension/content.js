@@ -32,7 +32,7 @@ if (!window.__foxBridge) {
     "a[href]", "button", "input:not([type=hidden])", "select", "textarea", "summary",
     "[role=button]", "[role=link]", "[role=checkbox]", "[role=radio]", "[role=tab]",
     "[role=menuitem]", "[role=option]", "[role=switch]", "[role=textbox]", "[role=combobox]",
-    "[contenteditable=''], [contenteditable=true]", "[onclick]", "[tabindex]:not([tabindex='-1'])",
+    "[contenteditable=''], [contenteditable=true], [contenteditable=plaintext-only]", "[onclick]", "[tabindex]:not([tabindex='-1'])",
   ].join(",");
 
   function isVisible(el) {
@@ -98,27 +98,41 @@ if (!window.__foxBridge) {
     return parts.join(" ");
   }
 
-  // For the permission question. An icon inside a button counts as the button.
-  function describeTarget({ ref, x, y }) {
-    const target = ref ? byRef(ref) : x !== undefined ? document.elementFromPoint(x, y) : document.activeElement;
-    const el = target?.closest(INTERACTIVE) || target;
-    if (!el || el === document.body) return "the page";
-    const link = el.tagName === "A" ? ` (${clean(el.href, 200)})` : "";
-    return `${roleOf(el)} ${JSON.stringify(nameOf(el))}${link}`;
+  // The element that Claude means: by ref, by coordinates, or the focused one.
+  function targetOf({ ref, x, y }) {
+    const byPoint = x !== undefined && y !== undefined;
+    const el = ref ? byRef(ref) : byPoint ? document.elementFromPoint(x, y) : document.activeElement || document.body;
+    if (!el) throw new Error(`Nothing at (${x}, ${y})`);
+    if (el.tagName === "IFRAME") throw new Error("This part is a separate page in a frame. Fox Bridge cannot act inside it.");
+    return el;
+  }
+
+  // An icon inside a button counts as the button.
+  const controlOf = (el) => el.closest(INTERACTIVE) || el;
+
+  // The text field at this element, or null. A link inside an editor belongs to the editor.
+  function fieldOf(el) {
+    if (!el.isContentEditable) return el.closest("input, textarea, select");
+    while (el.parentElement?.isContentEditable) el = el.parentElement;
+    return el;
   }
 
   function header() {
     return `Page: ${document.title}\nURL: ${location.href}\n`;
   }
 
-  function readPage({ max_items = 300 }) {
+  function readPage({ max_items = 300, offset = 0 }) {
     const els = [...document.querySelectorAll(INTERACTIVE + ",h1,h2,h3")].filter(isVisible);
-    const lines = els.slice(0, max_items).map(describe);
-    const more = els.length > max_items ? `\n... and ${els.length - max_items} more. Use find to narrow down.` : "";
+    const lines = [
+      ...(offset ? [] : scrollAreas()).map((el) => `${refFor(el)} scroll area ${JSON.stringify(nameOf(el))}`),
+      ...els.slice(offset, offset + max_items).map(describe),
+    ];
+    const next = offset + max_items;
+    const more = els.length > next ? `\n[more: offset=${next} of ${els.length}]` : "";
     return header() + lines.join("\n") + more;
   }
 
-  function find({ query }) {
+  function find({ query, wait }) {
     const q = query.toLowerCase();
     const matches = (el) => `${roleOf(el)} ${nameOf(el)} ${el.getAttribute("placeholder") || ""}`.toLowerCase().includes(q);
     let found = [...document.querySelectorAll(INTERACTIVE)].filter((el) => isVisible(el) && matches(el));
@@ -128,12 +142,17 @@ if (!window.__foxBridge) {
         (el) => el.children.length === 0 && isVisible(el) && clean(el.innerText, 500).toLowerCase().includes(q)
       );
     }
-    if (found.length === 0) return header() + `Nothing matches "${query}".`;
-    return header() + found.slice(0, 20).map(describe).join("\n");
+    const text = found.slice(0, 20).map(describe).join("\n") || `Nothing matches "${query}"${wait ? ` after ${wait} s` : ""}.`;
+    return { found: found.length > 0, text: header() + text };
   }
 
   function getPageText({ max_chars = 50000 }) {
-    const root = document.querySelector("main, article, [role=main]") || document.body;
+    // One article with most of the text is a post, maybe with short links to others.
+    // Many articles are a feed, so read the whole page.
+    const articles = [...document.querySelectorAll("article:not(article article)")];
+    const sizes = articles.map((el) => el.innerText.length);
+    const post = articles.find((el, i) => sizes[i] > 0 && sizes[i] >= 0.8 * sizes.reduce((sum, size) => sum + size));
+    const root = document.querySelector("main, [role=main]") || post || document.body;
     const body = (root.innerText || "").replace(/\n{3,}/g, "\n\n").trim();
     return header() + "\n" + body.slice(0, max_chars);
   }
@@ -143,34 +162,92 @@ if (!window.__foxBridge) {
     el.dispatchEvent(new Ctor(type, { bubbles: true, cancelable: true, view: window, clientX: x, clientY: y, button: 0 }));
   }
 
+  // A click on a label also reaches its checkbox, and the checkbox may lie over the label.
+  const reaches = (top, el) => el.contains(top) || top.contains(el)
+    || top.closest("label")?.control === el || el.closest("label")?.control === top;
+
+  // Is this a banner or a dialog over the element? Cards on many sites consist of layers,
+  // for example a link over the whole card. Such a layer is a part of the page and may be there.
+  function isOverlay(top, el) {
+    for (let part = top; part && !part.contains(el); part = part.parentElement) {
+      if (/fixed|sticky/.test(getComputedStyle(part).position)) return true;
+      if (part.matches("dialog, [role=dialog], [role=alertdialog], [aria-modal=true]")) return true;
+    }
+    return false;
+  }
+
+  // Finds where a user could click the element: in the middle, or closer to a corner
+  // if there is an icon in the middle. A link on two lines has two boxes.
+  // Fails if a user could not click it, for example under a cookie banner or in a closed menu.
+  const PLACES = [[0.5, 0.5], [0.2, 0.2], [0.8, 0.2], [0.2, 0.8], [0.8, 0.8]];
+  function clickPoint(el) {
+    const all = [...el.getClientRects()];
+    if (!all.length || getComputedStyle(el).visibility !== "visible") {
+      throw new Error(`Not clicked: ${describe(el)} is hidden now. Read the page again.`);
+    }
+    const boxes = all.filter((r) => r.width > 1 && r.height > 1);
+    let cover = null;
+    for (const r of boxes) {
+      for (const [across, down] of PLACES) {
+        const x = r.left + r.width * across, y = r.top + r.height * down;
+        const top = document.elementFromPoint(x, y);
+        if (top && (reaches(top, el) || !isOverlay(top, el))) return { x, y };
+        cover ??= top;
+      }
+    }
+    // Pages hide a real checkbox or make it tiny, and the user clicks its label or what is around it.
+    const shown = el.labels?.[0] || (boxes.length ? null : el.parentElement);
+    if (shown && shown !== document.body) clickPoint(shown);
+    else if (cover) throw new Error(`Not clicked: ${describe(el)} is covered by ${describe(controlOf(cover))}. Close or move that first.`);
+    else if (boxes.length) throw new Error(`Not clicked: ${describe(el)} is outside of the window. Open the menu or panel that contains it first.`);
+    const r = el.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  }
+
+  // Firefox takes a click from an extension for a popup attempt and does not open a new tab.
+  // So remember the address of such a link, and background.js opens it.
+  let newTab = null;
+
+  function clickNow(el, x, y) {
+    let event = null;
+    const remember = (e) => { event = e; };
+    window.addEventListener("click", remember, { capture: true, once: true });
+    if (el.click) el.click();
+    else mouse(el, "click", x, y); // SVG elements have no click()
+    window.removeEventListener("click", remember, true);
+    if (!event || event.defaultPrevented) return; // the page did something else
+    const link = el.closest("a[href], area[href]");
+    if (!link || link.download || !/^https?:/.test(link.href)) return;
+    const target = link.target || document.querySelector("base[target]")?.target || "_self";
+    const known = /^_(self|parent|top)$/i.test(target) || document.querySelector(`iframe[name="${CSS.escape(target)}"]`);
+    if (!known) newTab = link.href;
+  }
+
   function click({ ref, x, y }) {
-    let el;
+    if (!ref && (x === undefined || y === undefined)) throw new Error("Give ref or x and y");
+    const el = targetOf({ ref, x, y });
+    if (el.closest("button, input, select, textarea")?.matches(":disabled")) {
+      throw new Error(`Not clicked: ${describe(controlOf(el))} is disabled.`);
+    }
     if (ref) {
-      el = byRef(ref);
-      el.scrollIntoView({ block: "center", inline: "center" });
-      const r = el.getBoundingClientRect();
-      x = r.left + r.width / 2;
-      y = r.top + r.height / 2;
-    } else if (x !== undefined && y !== undefined) {
-      el = document.elementFromPoint(x, y);
-      if (!el) throw new Error(`Nothing at (${x}, ${y})`);
-    } else {
-      throw new Error("Give ref or x and y");
+      el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+      ({ x, y } = clickPoint(el));
     }
     mouse(el, "pointerdown", x, y);
     mouse(el, "mousedown", x, y);
     if (el.focus) el.focus();
     mouse(el, "pointerup", x, y);
     mouse(el, "mouseup", x, y);
-    if (el.click) el.click();
-    else mouse(el, "click", x, y); // SVG elements have no click()
+    clickNow(el, x, y);
     return "Clicked " + describe(el);
   }
 
-  function type({ text, ref, clear }) {
-    const el = ref ? byRef(ref) : document.activeElement;
-    if (!el || el === document.body) throw new Error("No field is focused. Give a ref.");
+  function type({ text, ref, x, y, clear }) {
+    const target = targetOf({ ref, x, y });
+    const el = x !== undefined && !ref ? fieldOf(target) || target : target;
+    if (el === document.body) throw new Error("No field is focused. Give a ref.");
     if (el.type === "password") throw new Error("Fox Bridge does not type into password fields.");
+    if (el.matches(":disabled") || el.readOnly) throw new Error(`Not typed: ${describe(el)} cannot be changed by a user.`);
     el.focus();
     if (el.tagName === "INPUT" || el.tagName === "TEXTAREA") {
       // Use the native setter so frameworks like React notice the change.
@@ -222,8 +299,22 @@ if (!window.__foxBridge) {
     ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Delete: 46,
   };
 
-  function pressKey({ key }) {
-    const el = document.activeElement || document.body;
+  function pressKey({ key, ref, x, y }) {
+    if (ref || (x !== undefined && y !== undefined)) {
+      const target = targetOf({ ref, x, y });
+      const wanted = fieldOf(target) || controlOf(target);
+      const before = document.activeElement;
+      wanted.focus();
+      // The element must take the focus, or give it to a field inside it. Otherwise
+      // the key would go to the field that had the focus before, maybe in another form.
+      // Exception: Claude chose a control, like a combobox, whose field has the focus already.
+      const now = document.activeElement;
+      const alreadyInside = now === before && ref && wanted === target && wanted.matches(INTERACTIVE);
+      if (now !== wanted && !(wanted.contains(now) && (now !== before || alreadyInside))) {
+        throw new Error(`Not pressed: ${describe(wanted)} cannot take keys.`);
+      }
+    }
+    const el = targetOf({}); // the focused element
     const base = key.replace(/^Shift\+/, "");
     const keyCode = KEY_CODES[base] || (base.length === 1 ? base.toUpperCase().charCodeAt(0) : 0);
     const opts = {
@@ -245,12 +336,16 @@ if (!window.__foxBridge) {
       action = " (the page handled it)";
     } else if (key === "Enter" && el.tagName === "INPUT" && el.form) {
       // Like a real Enter: click the form's submit button, or submit the form.
+      let sent = false;
+      const onSubmit = () => { sent = true; };
+      window.addEventListener("submit", onSubmit, true);
       const submit = el.form.querySelector("button:not([type]), button[type=submit], input[type=submit]");
       if (submit) submit.click();
       else el.form.requestSubmit();
-      action = " (form submitted)";
+      window.removeEventListener("submit", onSubmit, true);
+      action = sent ? " (form submitted)" : " (the form was not sent: its button is disabled, or a field is empty or wrong)";
     } else if (key === "Enter" && (el.tagName === "A" || el.tagName === "BUTTON")) {
-      el.click();
+      clickNow(el);
       action = " (clicked)";
     } else if (key === "Tab" || key === "Shift+Tab") {
       const next = focusNext(el, key === "Shift+Tab");
@@ -259,20 +354,68 @@ if (!window.__foxBridge) {
     return `Pressed ${key} on ${target}${action}`;
   }
 
-  function scroll({ direction = "down", amount = 1, ref }) {
-    if (ref) {
-      byRef(ref).scrollIntoView({ block: "center" });
+  // ---------- Scrolling ----------
+
+  const PAGE = document.scrollingElement || document.documentElement;
+
+  // The overflow of <html>, or of <body> if <html> has none, belongs to the whole page.
+  function pageOverflow(axis) {
+    const root = getComputedStyle(document.documentElement)["overflow" + axis];
+    return root !== "visible" || !document.body ? root : getComputedStyle(document.body)["overflow" + axis];
+  }
+
+  // Is this a box with its own scrollbar? axis: "X" or "Y".
+  function isScrollBox(el, axis) {
+    const hidden = axis === "Y" ? el.scrollHeight - el.clientHeight : el.scrollWidth - el.clientWidth;
+    if (hidden <= 1 || el === PAGE) return false;
+    if (el === document.body && getComputedStyle(document.documentElement)["overflow" + axis] === "visible") return false;
+    return /auto|scroll/.test(getComputedStyle(el)["overflow" + axis]);
+  }
+
+  const scrollBoxes = (axis) => [...document.querySelectorAll("body, body *")].filter((el) => isScrollBox(el, axis) && isVisible(el));
+
+  // For the list of elements. Text fields are in that list anyway.
+  const scrollAreas = () => scrollBoxes("Y").filter((el) => el.tagName !== "TEXTAREA").slice(0, 10);
+
+  // Without a place: the page, or the biggest box if the page does not scroll,
+  // as in many web apps and behind open dialogs.
+  function mainScroller(axis) {
+    const hidden = axis === "Y" ? PAGE.scrollHeight - PAGE.clientHeight : PAGE.scrollWidth - PAGE.clientWidth;
+    if (hidden > 1 && !/hidden|clip/.test(pageOverflow(axis))) return PAGE;
+    const area = (el) => el.clientWidth * el.clientHeight;
+    return scrollBoxes(axis).sort((a, b) => area(b) - area(a))[0] || PAGE;
+  }
+
+  function scroll({ direction, amount = 1, ref, x, y }) {
+    if (ref && !direction) {
+      byRef(ref).scrollIntoView({ block: "center", behavior: "instant" });
       return "Scrolled to " + ref;
     }
-    const dy = innerHeight * 0.8 * amount, dx = innerWidth * 0.8 * amount;
-    const by = { up: [0, -dy], down: [0, dy], left: [-dx, 0], right: [dx, 0] }[direction];
-    window.scrollBy(by[0], by[1]);
-    return `Scrolled ${direction}. Now at y=${Math.round(scrollY)} of ${document.documentElement.scrollHeight}`;
+    direction ??= "down";
+    const axis = direction === "up" || direction === "down" ? "Y" : "X";
+    let box;
+    if (ref || (x !== undefined && y !== undefined)) {
+      box = targetOf({ ref, x, y });
+      while (box && !isScrollBox(box, axis)) box = box.parentElement;
+      box ||= PAGE;
+    } else {
+      box = mainScroller(axis);
+    }
+
+    const [size, place, full] = axis === "Y" ? ["clientHeight", "scrollTop", "scrollHeight"] : ["clientWidth", "scrollLeft", "scrollWidth"];
+    const before = box[place];
+    const step = box[size] * 0.8 * amount * (direction === "up" || direction === "left" ? -1 : 1);
+    // "instant": some pages scroll smoothly, and then the new position is not known yet.
+    box.scrollBy({ [axis === "Y" ? "top" : "left"]: step, behavior: "instant" });
+    const name = box === PAGE ? "the page" : `${refFor(box)} ${JSON.stringify(nameOf(box))}`;
+    const position = `${axis.toLowerCase()}=${Math.round(box[place])} of ${box[full] - box[size]}`;
+    if (box[place] === before) return `Cannot scroll ${direction} any further in ${name}. At ${position}`;
+    const end = step > 0 && box[full] - box[size] - box[place] <= 1 ? " (the end)" : "";
+    return `Scrolled ${direction} in ${name}. Now at ${position}${end}`;
   }
 
   const handlers = {
     get_page_text: getPageText, read_page: readPage, find, click, type, press_key: pressKey, scroll,
-    describe_target: describeTarget,
   };
 
   browser.runtime.onMessage.addListener((msg) => {
@@ -280,7 +423,9 @@ if (!window.__foxBridge) {
     try {
       // The background script checked this host. The page may have changed since then.
       if (msg.host !== location.host) throw new Error("The page has changed. Try again.");
-      return Promise.resolve({ result: handlers[msg.method](msg.params || {}) });
+      newTab = null;
+      const result = handlers[msg.method](msg.params || {});
+      return Promise.resolve({ result, newTab });
     } catch (err) {
       return Promise.resolve({ error: String(err.message || err) });
     }

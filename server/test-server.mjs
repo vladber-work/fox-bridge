@@ -11,14 +11,14 @@ import { spawn } from "node:child_process";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { callText, callTool, closeChats, freePort, makeProof, newNonce, serverFile, sleep, startChat, waitForStatus, writeFakeClaude } from "./test-helpers.mjs";
+import { callText, callTool, closeChats, freePort, makeProof, newNonce, serverFile, startChat, waitForStatus } from "./test-helpers.mjs";
 
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "fox-bridge-test-"));
 let port, token, chatA, chatB;
 
 // Connects and goes through the handshake. Returns the outcome and the open socket.
 // "answer" can replace the normal proof, to act like an attacker.
-function connect(origin, key, answer, nonce = newNonce()) {
+function connect(origin, key, answer, nonce = newNonce(), version = "0.5.3") {
   return new Promise((resolve) => {
     const ws = new WebSocket(`ws://127.0.0.1:${port}`, origin ? { origin } : {});
     ws.on("open", () => ws.send(JSON.stringify({ type: "hello", nonce })));
@@ -26,7 +26,7 @@ function connect(origin, key, answer, nonce = newNonce()) {
       const msg = JSON.parse(raw);
       if (msg.type === "challenge") {
         const proof = answer ? answer(msg) : makeProof(key, "client", nonce, msg.nonce);
-        return ws.send(JSON.stringify({ type: "proof", proof }));
+        return ws.send(JSON.stringify({ type: "proof", proof, version }));
       }
       ws.off("message", onMessage);
       resolve({ outcome: msg.type, ws });
@@ -52,12 +52,7 @@ async function connectExtension() {
 
 before(async () => {
   port = await freePort();
-  const env = {
-    FOX_BRIDGE_PORT: port,
-    FOX_BRIDGE_HOME: path.join(tempDir, "home"),
-    FOX_BRIDGE_CLAUDE: writeFakeClaude(path.join(tempDir, "claude.cjs")),
-    CLAUDE_TEST: "1", // must not reach the claude that answers the side panel
-  };
+  const env = { FOX_BRIDGE_PORT: port, FOX_BRIDGE_HOME: path.join(tempDir, "home") };
   chatA = await startChat(env);
   await waitForStatus(chatA, /^Waiting/);
   chatB = await startChat(env);
@@ -252,137 +247,19 @@ test("tells that an old extension must be updated", async () => {
   ws.on("open", () => ws.send(JSON.stringify({ type: "hello", token })));
   assert.equal(await new Promise((resolve) => ws.on("close", resolve)), 4003);
   assert.match(await callText(chatB, "status"), /extension is too old/);
+
+  // Extensions before 0.5.3 connect, but ignore some options, like the ref of a key.
+  const old = await connect("moz-extension://test", token, undefined, newNonce(), null);
+  assert.equal(old.outcome, "welcome");
+  assert.match(await callText(chatB, "act", { action: "key", key: "Enter", ref: "ref_1" }), /extension is too old/);
+  await connectExtension();
+  assert.match(await callText(chatB, "status"), /^Connected/);
 });
 
-// Asks like the side panel does. Returns a function that waits for the last event.
-const SESSION = "11111111-2222-4333-8444-555555555555";
-function askFromPanel(ws, id, text, more = {}) {
-  const events = [];
-  const finished = new Promise((resolve) => ws.on("message", (raw) => {
-    const msg = JSON.parse(raw);
-    if (msg.type !== "chatEvent" || msg.id !== id) return;
-    events.push(msg);
-    if (["done", "stopped", "error"].includes(msg.event)) resolve(events);
-  }));
-  ws.send(JSON.stringify({ type: "chat", id, text, sessionId: SESSION, resume: false, tabId: 5, model: "sonnet", ...more }));
-  return { events, finished };
-}
-const textOf = (events) => events.filter((e) => e.event === "text").map((e) => e.text).join("");
-
-test("answers the side panel in pieces and allows no tool in advance", { timeout: 15000 }, async () => {
-  const { ws } = await connect("moz-extension://test", token);
-  const question = "--help is a question, not an option";
-  const events = await askFromPanel(ws, "a", question).finished;
-  assert.deepEqual(events.map((e) => e.event), ["started", "text", "step", "text", "text", "done"]);
-  assert.equal(events[2].text, "Reading the page");
-  const seen = JSON.parse(textOf(events).replace("Let me look.", ""));
-  assert.equal(seen.question, question);
-  assert.equal(seen.tab, "5");
-  assert.deepEqual(seen.leaked, []);
-  const option = (name) => seen.args[seen.args.indexOf(name) + 1];
-  assert.equal(option("--session-id"), SESSION);
-  assert.equal(option("--tools"), "");
-  assert.equal(option("--setting-sources"), "");
-  assert.equal(option("--permission-mode"), "default");
-  assert.ok(seen.args.includes("--strict-mcp-config"));
-  assert.ok(!seen.args.some((arg) => /allowed-?tools|dangerously/i.test(arg)));
-  assert.equal(option("--permission-prompt-tool"), "mcp__fox-bridge__approve");
-  assert.equal(JSON.parse(option("--mcp-config")).mcpServers["fox-bridge"].env.FOX_BRIDGE_PORT, port);
-
-  const [crashed] = await askFromPanel(ws, "b", "crash").finished;
-  assert.match(crashed.text, /without an answer \(code 3\)/);
-  const [forgotten] = (await askFromPanel(ws, "c", "forgotten").finished).slice(-1);
-  assert.match(forgotten.text, /no longer has this conversation/);
-  for (const wrong of [{ sessionId: "--dangerously-skip-permissions" }, { model: "--dangerously-skip-permissions" }, { tabId: "5" }]) {
-    const [refused] = await askFromPanel(ws, "d", "hi", wrong).finished;
-    assert.match(refused.text, /Wrong question format/);
+test("rejects half of a place and a negative offset", async () => {
+  await connectExtension();
+  for (const args of [{ action: "type", text: "9", x: 250 }, { action: "key", key: "Enter", y: 5 }]) {
+    assert.match(await callText(chatB, "act", args), /Give both x and y/);
   }
-  ws.close();
-  await waitForStatus(chatB, /^Waiting/);
-});
-
-test("stops an answer when the user or Firefox leaves", { timeout: 15000 }, async () => {
-  const { ws } = await connect("moz-extension://test", token);
-  const first = askFromPanel(ws, "a", "hang");
-  while (!textOf(first.events)) await sleep(20);
-  const [refused] = await askFromPanel(ws, "b", "too early").finished;
-  assert.match(refused.text, /still answering/);
-  ws.send(JSON.stringify({ type: "chatStop", id: "b" })); // another question: must change nothing
-  await sleep(200);
-  assert.equal(first.events.at(-1).event, "text");
-  ws.send(JSON.stringify({ type: "chatStop", id: "a" }));
-  assert.equal((await first.finished).at(-1).event, "stopped");
-
-  const second = askFromPanel(ws, "c", "hang");
-  while (!textOf(second.events)) await sleep(20);
-  ws.close();
-  await waitForStatus(chatB, /^Waiting/);
-  await sleep(300);
-  const next = await connect("moz-extension://test", token);
-  assert.equal((await askFromPanel(next.ws, "d", "again", { resume: true }).finished).at(-1).event, "done");
-  next.ws.close();
-  await waitForStatus(chatB, /^Waiting/);
-});
-
-test("uses the tab of the panel when Claude names no tab", async () => {
-  const ws = await connectExtension();
-  const chat = await startChat({ FOX_BRIDGE_PORT: port, FOX_BRIDGE_HOME: path.join(tempDir, "home"), FOX_BRIDGE_TAB: "5" });
-  await waitForStatus(chat, /^Connected/);
-  const sentTab = async (args) => JSON.parse(await callText(chat, "read", { mode: "find", query: "x", ...args })).params.tabId;
-  assert.equal(await sentTab({}), 5);
-  assert.equal(await sentTab({ tabId: 8 }), 8);
-  await chat.close();
-  ws.close();
-});
-
-test("asks the user before everything except looking at its own tabs", async () => {
-  const { ws } = await connect("moz-extension://test", token);
-  const asked = [];
-  let userSays = false;
-  ws.on("message", (raw) => {
-    const { id, method, params } = JSON.parse(raw);
-    if (method === "ask_permission") asked.push(params);
-    if (userSays === "error") return ws.send(JSON.stringify({ id, error: "blocked site" }));
-    ws.send(JSON.stringify({ id, result: method === "tab_new" ? { id: 9, title: "", url: "" } : userSays }));
-  });
-  const env = { FOX_BRIDGE_PORT: port, FOX_BRIDGE_HOME: path.join(tempDir, "home"), FOX_BRIDGE_TAB: "5", FOX_BRIDGE_QUESTION: "q1" };
-  const chat = await startChat(env);
-  await waitForStatus(chat, /^Connected/);
-  const approve = async (tool, input = {}) =>
-    JSON.parse(await callText(chat, "approve", { tool_name: `mcp__fox-bridge__${tool}`, input }));
-
-  const harmless = [["status"], ["read", { mode: "text" }], ["read", { mode: "text", tabId: 5 }], ["screenshot"], ["act", { action: "scroll" }]];
-  for (const [tool, input] of harmless) assert.equal((await approve(tool, input)).behavior, "allow", tool);
-  assert.equal(asked.length, 0);
-
-  const risky = [
-    ["read", { mode: "text", tabId: 8 }], ["screenshot", { tabId: 8 }], ["navigate", { url: "example.com" }],
-    ["tabs", { action: "list" }], ["tabs", { action: "new" }], ["tabs", { action: "close", tabId: 5 }],
-    ["act", { action: "click", ref: "ref_1" }], ["act", { action: "type", text: "x" }], ["act", { action: "key", key: "Enter" }],
-    ["approve", {}], ["something_new", {}],
-  ];
-  for (const [tool, input] of risky) assert.equal((await approve(tool, input)).behavior, "deny", tool);
-  assert.deepEqual(asked.map(({ tool, input }) => [tool, input]), risky);
-  assert.ok(asked.every(({ questionId, tabId }) => questionId === "q1" && tabId === 5));
-
-  // Only a real "true" counts as Allow.
-  userSays = "yes";
-  assert.equal((await approve("navigate", { url: "example.com" })).behavior, "deny");
-  userSays = true;
-  assert.deepEqual(await approve("navigate", { url: "example.com" }), { behavior: "allow", updatedInput: { url: "example.com" } });
-  userSays = "error";
-  assert.deepEqual(await approve("navigate", { url: "bank.com" }), { behavior: "deny", message: "blocked site" });
-
-  // A tab that Claude opened itself can be read without a question.
-  userSays = true;
-  await callTool(chat, "tabs", { action: "new" });
-  asked.length = 0;
-  assert.equal((await approve("read", { mode: "text", tabId: 9 })).behavior, "allow");
-  assert.equal(asked.length, 0);
-  await chat.close();
-  ws.close();
-});
-
-test("normal chats have no approve tool", async () => {
-  assert.match(await callText(chatB, "approve", { tool_name: "x", input: {} }), /approve not found/);
+  assert.match(await callText(chatB, "read", { mode: "elements", offset: -5 }), /offset/);
 });

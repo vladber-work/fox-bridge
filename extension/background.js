@@ -9,7 +9,6 @@ const LOAD_TIMEOUT_MS = 20000;
 let ws = null;
 let state = "off"; // off | no-key | connecting | connected | bad-key
 let retryTimer = null;
-let serverHasChat = false; // an older server cannot answer the side panel
 let blockedSites = []; // loaded in connect(), so always before the first command
 
 // ---------- Settings and connection ----------
@@ -35,14 +34,12 @@ async function getSettings() {
   return s;
 }
 
-const getStatus = () => ({ state, chat: serverHasChat });
-
 function setState(next) {
   state = next;
   const badge = { connected: "ON", "bad-key": "KEY", "no-key": "KEY" }[next] || "";
   browser.browserAction.setBadgeText({ text: badge });
   browser.browserAction.setBadgeBackgroundColor({ color: next === "connected" ? "#2e7d32" : "#c62828" });
-  browser.runtime.sendMessage({ type: "status", ...getStatus() }).catch(() => {}); // popup and panel may be closed
+  browser.runtime.sendMessage({ type: "status", state }).catch(() => {}); // popup may be closed
 }
 
 function disconnect() {
@@ -66,9 +63,13 @@ async function makeProof(key, side, clientNonce, serverNonce) {
   return toHex(new Uint8Array(signature));
 }
 
+let connectRun = 0;
+
 async function connect() {
+  const run = ++connectRun;
   disconnect();
   const { enabled, token, port, blockedSites: sites } = await getSettings();
+  if (run !== connectRun) return; // the settings changed again, and a newer call uses them
   blockedSites = sites;
   if (!enabled) return setState("off");
   if (!token) return setState("no-key");
@@ -93,18 +94,14 @@ async function connect() {
         return;
       }
       trusted = true;
-      socket.send(JSON.stringify({ type: "proof", proof: await makeProof(token, "client", nonce, msg.nonce) }));
+      socket.send(JSON.stringify({
+        type: "proof",
+        proof: await makeProof(token, "client", nonce, msg.nonce),
+        version: browser.runtime.getManifest().version,
+      }));
       return;
     }
-    if (msg.type === "welcome") {
-      serverHasChat = Boolean(msg.chat);
-      return setState("connected");
-    }
-    if (msg.type === "chatEvent") {
-      questions.get(msg.id)?.port.postMessage(msg);
-      if (["done", "stopped", "error"].includes(msg.event)) forgetQuestion(msg.id);
-      return;
-    }
+    if (msg.type === "welcome") return setState("connected");
     if (msg.id === undefined) return;
     try {
       const result = await runCommand(msg.method, msg.params || {});
@@ -129,119 +126,22 @@ async function connect() {
   };
 }
 
-// The side panel keeps its chats in the same storage. They must not restart the connection.
+// Only the settings: deleting old chats (below) must not restart the connection.
 browser.storage.onChanged.addListener((changes) => {
   if (["enabled", "token", "port", "blockedSites"].some((name) => name in changes)) connect();
 });
 
+// Extension 0.4.0 had a side panel. Delete the chats that it saved.
+async function deletePanelChats() {
+  const names = Object.keys(await browser.storage.local.get(null));
+  const old = names.filter((name) => name.startsWith("chat:") || name === "model");
+  if (old.length) await browser.storage.local.remove(old);
+}
+deletePanelChats();
+
 browser.runtime.onMessage.addListener((msg) => {
-  if (msg && msg.type === "getStatus") return getManaged().then((m) => ({ ...getStatus(), managed: Boolean(m.token) }));
+  if (msg && msg.type === "getStatus") return getManaged().then((m) => ({ state, managed: Boolean(m.token) }));
   if (msg && msg.type === "reconnect") { connect(); return Promise.resolve({ ok: true }); }
-});
-
-// ---------- Side panel ----------
-
-const questions = new Map(); // question id -> the panel that waits for the answer
-
-const permissions = new Map(); // permission id -> { questionId, site, resolve }
-
-function forgetQuestion(id) {
-  questions.delete(id);
-  for (const [permissionId, { questionId, resolve }] of permissions) {
-    if (questionId !== id) continue;
-    permissions.delete(permissionId);
-    resolve(false);
-  }
-}
-
-// Shows the buttons in the panel and waits for the click, unless the user has
-// already allowed everything on this site.
-async function askPermission({ questionId, tool, input, tabId }) {
-  const text = await describeAction(tool, input, tabId);
-  const site = await siteOfAction(tool, input, tabId);
-  const panel = questions.get(questionId);
-  if (!panel) throw new Error("The side panel is closed, so the user cannot allow this.");
-  if (site && panel.sites.has(site)) {
-    panel.port.postMessage({ id: questionId, event: "step", text: `Allowed on this site: ${text}` });
-    return true;
-  }
-  const permissionId = crypto.randomUUID();
-  return new Promise((resolve) => {
-    permissions.set(permissionId, { questionId, site, resolve });
-    panel.port.postMessage({ id: questionId, event: "permission", permissionId, text, site: site && new URL(site).host });
-  });
-}
-
-// The site that the user can allow as a whole, or null if this action always needs a question:
-// the tab list, closing and switching tabs, and "back", which can lead to any site.
-async function siteOfAction(tool, { action, url, tabId }, panelTab) {
-  let address;
-  if (tool === "navigate" || (tool === "tabs" && action === "new")) {
-    if (!url || url === "back" || url === "forward") return null;
-    address = normalizeUrl(url);
-  } else if (tool === "tabs") {
-    return null;
-  } else {
-    address = (await resolveTab(tabId ?? panelTab)).url;
-  }
-  const { protocol, origin } = new URL(address);
-  return protocol === "https:" || protocol === "http:" ? origin : null;
-}
-
-// Tells the user what will happen. Names and addresses come from Firefox and
-// the page, never from Claude: a page could have tricked Claude.
-async function describeAction(tool, input, panelTab) {
-  const { action, url } = input;
-  if (tool === "tabs" && action === "list") return "See the titles and addresses of your open tabs";
-  if (tool === "tabs" && action === "new") return url ? `Open ${normalizeUrl(url)} in a new tab` : "Open a new tab";
-
-  const tab = await resolveTab(input.tabId ?? panelTab);
-  const named = `the tab "${tab.title}" (${tab.url})`;
-  const where = tab.id === panelTab ? "" : ` in ${named}`;
-  if (tool === "tabs" && action === "close") return `Close ${named}`;
-  if (tool === "tabs" && action === "activate") return `Switch to ${named}`;
-  if (tool === "read" || tool === "screenshot") return `Read ${named}`;
-  if (tool === "navigate") {
-    if (url === "back" || url === "forward") return `Go ${url}${where}`;
-    return `Open ${normalizeUrl(url)}${where || " in this tab"}`;
-  }
-  if (tool === "act") {
-    if (action === "scroll") return `Scroll${where}`;
-    const target = `${await inPage(tab.id, "describe_target", input)} on ${new URL(tab.url).host}${where}`;
-    if (action === "click") return `Click ${target}`;
-    if (action === "key") return `Press ${input.key} in ${target}`;
-    if (action === "type") return `${input.clear ? "Replace the text with" : "Type"} "${input.text}" in ${target}`;
-  }
-  throw new Error(`Unknown action: ${tool} ${action || ""}`);
-}
-
-// Every window has its own panel. A panel keeps a port open while it is visible.
-browser.runtime.onConnect.addListener((port) => {
-  const panel = { port, sessionId: null, sites: new Set() }; // sites: allowed until another chat starts
-  const send = (msg) => { if (state === "connected") ws.send(JSON.stringify(msg)); };
-  port.onMessage.addListener((msg) => {
-    if (msg.type === "permissionAnswer") {
-      const permission = permissions.get(msg.permissionId);
-      if (msg.wholeSite && permission?.site) panel.sites.add(permission.site);
-      permission?.resolve(msg.allow === true);
-      permissions.delete(msg.permissionId);
-      return;
-    }
-    if (msg.type === "chat") {
-      if (msg.sessionId !== panel.sessionId) panel.sites.clear();
-      panel.sessionId = msg.sessionId;
-      questions.set(msg.id, panel);
-    }
-    send(msg); // chat or chatStop
-  });
-  // The user closed the panel, so nobody needs the answer.
-  port.onDisconnect.addListener(() => {
-    for (const [id, owner] of questions) {
-      if (owner !== panel) continue;
-      forgetQuestion(id);
-      send({ type: "chatStop", id });
-    }
-  });
 });
 
 connect();
@@ -291,8 +191,10 @@ function waitForLoad(tabId, afterLoading = false) {
     const done = () => {
       clearTimeout(timer);
       browser.tabs.onUpdated.removeListener(listener);
+      browser.tabs.onRemoved.removeListener(onRemoved);
       resolve();
     };
+    const onRemoved = (id) => { if (id === tabId) done(); };
     const listener = (id, info) => {
       if (id !== tabId) return;
       if (info.status === "loading") sawLoading = true;
@@ -300,6 +202,7 @@ function waitForLoad(tabId, afterLoading = false) {
     };
     const timer = setTimeout(done, LOAD_TIMEOUT_MS);
     browser.tabs.onUpdated.addListener(listener);
+    browser.tabs.onRemoved.addListener(onRemoved);
   });
 }
 
@@ -330,21 +233,104 @@ async function inPage(tabId, method, params) {
   } catch (err) {
     throw new Error(`Firefox does not allow extensions on this page (${tab.url}). ${err.message}`);
   }
-  const reply = await browser.tabs.sendMessage(tab.id, { foxBridge: true, method, params, host: new URL(tab.url).host });
-  if (reply && reply.error) throw new Error(reply.error);
-  if (ACTIONS.has(method)) await settle(tab.id);
-  return reply && reply.result;
+  const send = async () => {
+    const reply = await browser.tabs.sendMessage(tab.id, { foxBridge: true, method, params, host: new URL(tab.url).host });
+    if (reply && reply.error) throw new Error(reply.error);
+    return reply || {}; // no reply: the page is gone
+  };
+  return ACTIONS.has(method) ? withOutcome(tab, send) : (await send()).result;
 }
 
 // Commands that may change the page. After them, give the page a moment
 // and wait for a new page to load if the action started one.
 const ACTIONS = new Set(["click", "type", "press_key"]);
 const SETTLE_MS = 400;
+const FIND_AGAIN_MS = 250;
 
-async function settle(tabId) {
-  await new Promise((r) => setTimeout(r, SETTLE_MS));
+async function finishLoading(tabId) {
   const tab = await browser.tabs.get(tabId).catch(() => null); // the action may have closed the tab
   if (tab && tab.status === "loading") await waitForLoad(tabId);
+}
+
+// Does an action and adds to its answer where it led, so Claude does not have to look:
+// another address, a new tab, or a closed tab.
+async function withOutcome(before, action) {
+  const tabIds = [before.id]; // and the tabs that it opens
+  const onCreated = (tab) => { if (tab.openerTabId === before.id) tabIds.push(tab.id); };
+  // Firefox shows the new tab. If Claude works in the background, go back to the user's tab.
+  // Only once: after that it is the user who opens the new tab.
+  const seen = new Set([before.id]);
+  let userTab = null;
+  const onActivated = ({ tabId, previousTabId }) => {
+    if (!tabIds.includes(tabId) || seen.has(tabId)) return;
+    seen.add(tabId);
+    if (!tabIds.includes(previousTabId)) userTab = previousTabId; // else two new tabs opened at once
+    if (userTab) browser.tabs.update(userTab, { active: true }).catch(() => {}); // the user may have closed it
+  };
+  browser.tabs.onCreated.addListener(onCreated);
+  browser.tabs.onActivated.addListener(onActivated);
+  const lines = [];
+  try {
+    const { result, newTab } = await action();
+    lines.push(result);
+    await new Promise((r) => setTimeout(r, SETTLE_MS));
+    // All tabs load at the same time. One after another could take longer than the server waits.
+    const loads = tabIds.map(finishLoading);
+    // A link to a new tab that Firefox did not open (see clickNow in content.js).
+    if (newTab && isBlocked(newTab)) {
+      lines.push("The link was not opened: the user blocked this site in Fox Bridge.");
+    } else if (newTab && tabIds.length === 1) {
+      const tab = await browser.tabs.create({ url: newTab, active: false, windowId: before.windowId });
+      tabIds.push(tab.id);
+      seen.add(tab.id); // it opened in the background, so only the user can switch to it
+      loads.push(waitForLoad(tab.id));
+    }
+    await Promise.all(loads);
+  } finally {
+    browser.tabs.onCreated.removeListener(onCreated);
+    browser.tabs.onActivated.removeListener(onActivated);
+  }
+  const place = (tab) => {
+    const { title, url } = tabInfo(tab);
+    return `${title} | ${url.length > 80 ? url.slice(0, 77) + "..." : url}`; // long addresses waste space
+  };
+  const after = await browser.tabs.get(before.id).catch(() => null);
+  if (!after) lines.push("The tab is closed.");
+  else if (after.url !== before.url) lines.push(`The tab is now at: ${place(after)}`);
+  for (const id of tabIds.slice(1)) {
+    const tab = await browser.tabs.get(id).catch(() => null);
+    if (tab) lines.push(`Opened a new tab: ${id} | ${place(tab)}`);
+  }
+  return lines.join("\n");
+}
+
+function orTimeout(promise, ms) {
+  const timeout = new Promise((_, reject) => {
+    setTimeout(() => reject(new Error("The page is still loading. Try again later, or take a screenshot.")), ms);
+  });
+  return Promise.race([promise, timeout]);
+}
+
+// Looks for elements, if asked again and again until something appears.
+// The search runs from here because the page may change to another one meanwhile.
+async function find({ tabId, query, wait = 0 }) {
+  const { id } = await resolveTab(tabId); // the user may switch tabs while we wait
+  const deadline = Date.now() + wait * 1000;
+  while (true) {
+    let answer, problem;
+    try {
+      const search = inPage(id, "find", { query, wait });
+      // Firefox runs scripts in a page only after its text has arrived, which may take forever.
+      answer = await (wait ? orTimeout(search, Math.max(deadline - Date.now(), 1000)) : search);
+    } catch (err) { problem = err; }
+    if (answer?.found) return answer.text;
+    if (Date.now() >= deadline) {
+      if (answer) return answer.text;
+      throw problem || new Error("The page has changed. Try again.");
+    }
+    await new Promise((r) => setTimeout(r, FIND_AGAIN_MS));
+    await resolveTab(id); // stop at once if the tab is closed or shows a blocked site
+  }
 }
 
 async function runCommand(method, p) {
@@ -392,14 +378,13 @@ async function runCommand(method, p) {
     }
     case "get_page_text":
     case "read_page":
-    case "find":
     case "click":
     case "type":
     case "press_key":
     case "scroll":
       return inPage(p.tabId, method, p);
-    case "ask_permission":
-      return askPermission(p);
+    case "find":
+      return find(p);
     default:
       throw new Error(`Unknown command: ${method}`);
   }

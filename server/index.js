@@ -14,7 +14,6 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { askClaude, stopClaude } from "./panel.js";
 
 const PORT = Number(process.env.FOX_BRIDGE_PORT || 17320);
 const CONFIG_DIR = process.env.FOX_BRIDGE_HOME || path.join(os.homedir(), ".fox-bridge");
@@ -25,11 +24,7 @@ const EXTENSION_ID = "fox-bridge@vladber";
 const MANAGED_FILE = path.join(
   os.homedir(), "Library", "Application Support", "Mozilla", "ManagedStorage", `${EXTENSION_ID}.json`
 );
-// Set when Claude answers the side panel: the tab from which the user asked.
-const DEFAULT_TAB = process.env.FOX_BRIDGE_TAB ? Number(process.env.FOX_BRIDGE_TAB) : undefined;
-const QUESTION_ID = process.env.FOX_BRIDGE_QUESTION; // the question that Claude is answering there
 const COMMAND_TIMEOUT_MS = 30000;
-const PERMISSION_TIMEOUT_MS = 15 * 60 * 1000; // the user needs time to read and decide
 const HUB_TIMEOUT_MS = 3000; // how long a relay waits for the hub to accept it
 
 // stdout belongs to MCP, so all logs go to stderr.
@@ -111,12 +106,11 @@ let nextId = 1;
 const pending = new Map(); // id -> { resolve, reject, timer }
 
 function waitFor(id, label) {
-  const timeout = label === "ask_permission" ? PERMISSION_TIMEOUT_MS : COMMAND_TIMEOUT_MS;
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       pending.delete(id);
-      reject(new Error(`Firefox did not answer "${label}" in ${timeout / 1000} s`));
-    }, timeout);
+      reject(new Error(`Firefox did not answer "${label}" in ${COMMAND_TIMEOUT_MS / 1000} s`));
+    }, COMMAND_TIMEOUT_MS);
     pending.set(id, { resolve, reject, timer });
   });
 }
@@ -142,7 +136,7 @@ function rejectAll(reason) {
 
 let role = "starting"; // starting | hub | relay
 let extension = null; // hub only: the authorized extension socket
-let oldExtension = false; // hub only: an extension without the handshake tried to connect
+let oldExtension = false; // hub only: the extension does not know the handshake or the newer commands
 let hubSocket = null; // relay only: the socket to the hub
 let problem = null; // why this copy cannot connect, or null
 
@@ -156,7 +150,7 @@ const NOT_CONNECTED =
   "Firefox is not connected. Open Firefox, click the Fox Bridge icon and check that it says Connected.";
 
 const OLD_EXTENSION =
-  "The Fox Bridge extension is too old for this server. Install version 0.3.0 or newer in Firefox.";
+  "The Fox Bridge extension is too old for this server. Install version 0.5.3 or newer in Firefox.";
 
 function start() {
   const wss = new WebSocketServer({
@@ -199,26 +193,22 @@ function onHubConnection(ws, req) {
         return;
       }
       if (msg.type !== "proof" || !clientNonce || !isProof(msg.proof, "client", clientNonce, serverNonce)) {
-        if (fromExtension && msg.type === "hello" && msg.token) oldExtension = true;
+        if (fromExtension && !extension && msg.type === "hello" && msg.token) oldExtension = true;
         ws.close(4003, "bad handshake");
         return;
       }
       clearTimeout(authTimer);
       authorized = true;
       if (fromExtension) {
-        oldExtension = false;
+        oldExtension = !msg.version; // sent since 0.5.3. Older ones ignore, for example, the ref of a key.
         if (extension) extension.close(4000, "replaced by a new connection");
         extension = ws;
         log("extension connected");
       }
-      ws.send(JSON.stringify({ type: "welcome", chat: true })); // chat: this server can answer the side panel
+      ws.send(JSON.stringify({ type: "welcome" }));
       return;
     }
 
-    if (fromExtension && msg.type === "chat") {
-      return askClaude(msg, (event) => ws.send(JSON.stringify({ type: "chatEvent", id: msg.id, ...event })));
-    }
-    if (fromExtension && msg.type === "chatStop") return stopClaude(msg.id);
     if (fromExtension) return settle(msg);
 
     // A relay asks the hub to run a command.
@@ -234,7 +224,6 @@ function onHubConnection(ws, req) {
     clearTimeout(authTimer);
     if (extension === ws) {
       extension = null;
-      stopClaude();
       rejectAll("Firefox disconnected");
       log("extension disconnected");
     }
@@ -242,7 +231,7 @@ function onHubConnection(ws, req) {
 }
 
 function hubCall(method, params = {}) {
-  if (!extension && oldExtension) return Promise.reject(new Error(OLD_EXTENSION));
+  if (oldExtension) return Promise.reject(new Error(OLD_EXTENSION));
   if (method === "__status") return Promise.resolve(Boolean(extension));
   if (!extension) return Promise.reject(new Error(NOT_CONNECTED));
   const id = nextId++;
@@ -301,8 +290,7 @@ function becomeRelay() {
 }
 
 // Send one command to Firefox, directly (hub) or through the hub (relay).
-function call(method, args = {}) {
-  const params = { ...args, tabId: args.tabId ?? DEFAULT_TAB };
+function call(method, params = {}) {
   if (role === "hub") return hubCall(method, params);
   if (role === "relay" && hubSocket) {
     const id = nextId++;
@@ -332,9 +320,7 @@ const INSTRUCTIONS = [
   "To save context, find a tab with tabs list and a query instead of listing all windows, and read page text in parts.",
 ].join(" ");
 
-const mcp = new McpServer({ name: "fox-bridge", version: "0.5.0" }, {
-  instructions: QUESTION_ID ? undefined : INSTRUCTIONS, // panel.js has its own instructions
-});
+const mcp = new McpServer({ name: "fox-bridge", version: "0.6.0" }, { instructions: INSTRUCTIONS });
 
 const text = (value) => ({ content: [{ type: "text", text: String(value) }] });
 const fail = (err) => ({ content: [{ type: "text", text: `Error: ${err.message}` }], isError: true });
@@ -350,9 +336,6 @@ const shortUrl = (url = "") => (url.length > 80 ? url.slice(0, 77) + "..." : url
 const tabLine = (t) => `${t.id}${t.active ? " *" : ""} | ${t.title} | ${shortUrl(t.url)}`;
 
 const tabId = z.number().int().optional().describe("Tab id. Default: active tab.");
-
-// Side panel only: the tabs that Claude may read without asking the user.
-const ownTabs = new Set([DEFAULT_TAB]);
 
 // Hints for MCP clients. Tools without a hint count as able to change things.
 const READ_ONLY = { readOnlyHint: true };
@@ -380,11 +363,7 @@ mcp.registerTool("tabs", {
     const tabs = await call("tabs_list", { query, current_window: !all });
     return text(tabs.length ? tabs.map(tabLine).join("\n") : "No tabs match.");
   }
-  if (action === "new") {
-    const tab = await call("tab_new", { url });
-    ownTabs.add(tab.id);
-    return text(tabLine(tab));
-  }
+  if (action === "new") return text(tabLine(await call("tab_new", { url })));
   if (tabId === undefined) throw new Error(`tabId is needed for ${action}`);
   if (action === "close") return text(await call("tab_close", { tabId }));
   return text(tabLine(await call("tab_activate", { tabId })));
@@ -396,20 +375,21 @@ mcp.registerTool("navigate", {
 }, run(async (args) => text(tabLine(await call("navigate", args)))));
 
 mcp.registerTool("read", {
-  description: "Read a page. text: visible text. elements: links, buttons, fields with refs. find: elements matching query.",
+  description: "Read a page. text: visible text. elements: scroll areas, links, buttons, fields with refs. find: elements matching query, at once or within wait seconds.",
   inputSchema: {
     mode: z.enum(["text", "elements", "find"]),
     query: z.string().optional().describe("For find."),
-    offset: z.number().int().optional().describe("For text: start from this character."),
+    offset: z.number().int().min(0).optional().describe("For text: start from this character. For elements: from this element."),
+    wait: z.number().min(0).max(15).optional().describe("For find: seconds to wait until something matches."),
     tabId,
   },
   annotations: READ_ONLY,
-}, run(async ({ mode, query, offset = 0, tabId }) => {
+}, run(async ({ mode, query, offset = 0, wait, tabId }) => {
   if (mode === "find") {
     if (!query) throw new Error("query is needed for find");
-    return text(await call("find", { query, tabId }));
+    return text(await call("find", { query, wait, tabId }));
   }
-  if (mode === "elements") return text(await call("read_page", { max_items: ELEMENT_LIMIT, tabId }));
+  if (mode === "elements") return text(await call("read_page", { max_items: ELEMENT_LIMIT, offset, tabId }));
   // Ask for one extra character to know if more text follows.
   const full = await call("get_page_text", { max_chars: offset + TEXT_LIMIT + 1, tabId });
   const [head, ...rest] = full.split("\n\n");
@@ -420,7 +400,7 @@ mcp.registerTool("read", {
 }));
 
 mcp.registerTool("act", {
-  description: "Do something on a page: click (ref or x,y), type (into ref or focused field; picks dropdown options; no password fields), key (e.g. Enter, Escape, Tab), scroll.",
+  description: "Do something on a page and learn if the address changed or a tab opened: click (ref or x,y), type (into ref, x,y or focused field; picks dropdown options; no password fields), key (e.g. Enter, Escape, Tab; ref or x,y focuses that element first), scroll (the page, or with ref or x,y the box at that place; ref without direction only brings it into view).",
   inputSchema: {
     action: z.enum(["click", "type", "key", "scroll"]),
     ref: z.string().optional().describe('Element ref from read, e.g. "ref_12".'),
@@ -436,6 +416,7 @@ mcp.registerTool("act", {
 }, run(async ({ action, ...p }) => {
   if (action === "type" && p.text === undefined) throw new Error("text is needed for type");
   if (action === "key" && !p.key) throw new Error("key is needed for key");
+  if ((p.x === undefined) !== (p.y === undefined)) throw new Error("Give both x and y");
   const method = { click: "click", type: "type", key: "press_key", scroll: "scroll" }[action];
   return text(await call(method, p));
 }));
@@ -449,34 +430,6 @@ mcp.registerTool("screenshot", {
   const base64 = String(dataUrl).replace(/^data:image\/\w+;base64,/, "");
   return { content: [{ type: "image", data: base64, mimeType: "image/png" }] };
 }));
-
-// ---------- Permissions in the side panel ----------
-
-// Looking at its own tabs changes nothing. Everything else needs the user's click.
-function isHarmless(tool, { action, tabId = DEFAULT_TAB }) {
-  if (tool === "status") return true;
-  const looks = tool === "read" || tool === "screenshot" || (tool === "act" && action === "scroll");
-  return looks && ownTabs.has(tabId);
-}
-
-// Claude Code calls this tool before every other tool and obeys the answer
-// (see --permission-prompt-tool in panel.js). Normal chats do not get it.
-if (QUESTION_ID) {
-  mcp.registerTool("approve", {
-    description: "Claude Code uses this to ask the user. Never call it yourself.",
-    inputSchema: { tool_name: z.string(), input: z.record(z.string(), z.any()) },
-  }, async ({ tool_name, input }) => {
-    const tool = tool_name.replace("mcp__fox-bridge__", "");
-    let message = "The user did not allow this. Do not try to do it in another way.";
-    let allowed = false;
-    try {
-      allowed = isHarmless(tool, input) || (await call("ask_permission", { questionId: QUESTION_ID, tool, input })) === true;
-    } catch (err) {
-      message = err.message;
-    }
-    return text(JSON.stringify(allowed ? { behavior: "allow", updatedInput: input } : { behavior: "deny", message }));
-  });
-}
 
 // Claude closes stdin when it quits or crashes. Without this the open port
 // would keep the process running, and it would hold the port forever.
