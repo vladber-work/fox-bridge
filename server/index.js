@@ -136,7 +136,7 @@ function rejectAll(reason) {
 
 let role = "starting"; // starting | hub | relay
 let extension = null; // hub only: the authorized extension socket
-let oldExtension = false; // hub only: an extension without the handshake tried to connect
+let oldExtension = false; // hub only: the extension does not know the handshake or the newer commands
 let hubSocket = null; // relay only: the socket to the hub
 let problem = null; // why this copy cannot connect, or null
 
@@ -150,7 +150,7 @@ const NOT_CONNECTED =
   "Firefox is not connected. Open Firefox, click the Fox Bridge icon and check that it says Connected.";
 
 const OLD_EXTENSION =
-  "The Fox Bridge extension is too old for this server. Install version 0.3.0 or newer in Firefox.";
+  "The Fox Bridge extension is too old for this server. Install version 0.5.3 or newer in Firefox.";
 
 function start() {
   const wss = new WebSocketServer({
@@ -193,14 +193,14 @@ function onHubConnection(ws, req) {
         return;
       }
       if (msg.type !== "proof" || !clientNonce || !isProof(msg.proof, "client", clientNonce, serverNonce)) {
-        if (fromExtension && msg.type === "hello" && msg.token) oldExtension = true;
+        if (fromExtension && !extension && msg.type === "hello" && msg.token) oldExtension = true;
         ws.close(4003, "bad handshake");
         return;
       }
       clearTimeout(authTimer);
       authorized = true;
       if (fromExtension) {
-        oldExtension = false;
+        oldExtension = !msg.version; // sent since 0.5.3. Older ones ignore, for example, the ref of a key.
         if (extension) extension.close(4000, "replaced by a new connection");
         extension = ws;
         log("extension connected");
@@ -231,7 +231,7 @@ function onHubConnection(ws, req) {
 }
 
 function hubCall(method, params = {}) {
-  if (!extension && oldExtension) return Promise.reject(new Error(OLD_EXTENSION));
+  if (oldExtension) return Promise.reject(new Error(OLD_EXTENSION));
   if (method === "__status") return Promise.resolve(Boolean(extension));
   if (!extension) return Promise.reject(new Error(NOT_CONNECTED));
   const id = nextId++;
@@ -379,7 +379,7 @@ mcp.registerTool("read", {
   inputSchema: {
     mode: z.enum(["text", "elements", "find"]),
     query: z.string().optional().describe("For find."),
-    offset: z.number().int().optional().describe("For text: start from this character. For elements: from this element."),
+    offset: z.number().int().min(0).optional().describe("For text: start from this character. For elements: from this element."),
     wait: z.number().min(0).max(15).optional().describe("For find: seconds to wait until something matches."),
     tabId,
   },
@@ -416,6 +416,7 @@ mcp.registerTool("act", {
 }, run(async ({ action, ...p }) => {
   if (action === "type" && p.text === undefined) throw new Error("text is needed for type");
   if (action === "key" && !p.key) throw new Error("key is needed for key");
+  if ((p.x === undefined) !== (p.y === undefined)) throw new Error("Give both x and y");
   const method = { click: "click", type: "type", key: "press_key", scroll: "scroll" }[action];
   return text(await call(method, p));
 }));

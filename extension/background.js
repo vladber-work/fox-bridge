@@ -63,9 +63,13 @@ async function makeProof(key, side, clientNonce, serverNonce) {
   return toHex(new Uint8Array(signature));
 }
 
+let connectRun = 0;
+
 async function connect() {
+  const run = ++connectRun;
   disconnect();
   const { enabled, token, port, blockedSites: sites } = await getSettings();
+  if (run !== connectRun) return; // the settings changed again, and a newer call uses them
   blockedSites = sites;
   if (!enabled) return setState("off");
   if (!token) return setState("no-key");
@@ -90,7 +94,11 @@ async function connect() {
         return;
       }
       trusted = true;
-      socket.send(JSON.stringify({ type: "proof", proof: await makeProof(token, "client", nonce, msg.nonce) }));
+      socket.send(JSON.stringify({
+        type: "proof",
+        proof: await makeProof(token, "client", nonce, msg.nonce),
+        version: browser.runtime.getManifest().version,
+      }));
       return;
     }
     if (msg.type === "welcome") return setState("connected");
@@ -118,7 +126,10 @@ async function connect() {
   };
 }
 
-browser.storage.onChanged.addListener(() => connect());
+// Only the settings: deleting old chats (below) must not restart the connection.
+browser.storage.onChanged.addListener((changes) => {
+  if (["enabled", "token", "port", "blockedSites"].some((name) => name in changes)) connect();
+});
 
 // Extension 0.4.0 had a side panel. Delete the chats that it saved.
 async function deletePanelChats() {
@@ -225,9 +236,9 @@ async function inPage(tabId, method, params) {
   const send = async () => {
     const reply = await browser.tabs.sendMessage(tab.id, { foxBridge: true, method, params, host: new URL(tab.url).host });
     if (reply && reply.error) throw new Error(reply.error);
-    return reply && reply.result;
+    return reply || {}; // no reply: the page is gone
   };
-  return ACTIONS.has(method) ? withOutcome(tab, send) : send();
+  return ACTIONS.has(method) ? withOutcome(tab, send) : (await send()).result;
 }
 
 // Commands that may change the page. After them, give the page a moment
@@ -236,14 +247,9 @@ const ACTIONS = new Set(["click", "type", "press_key"]);
 const SETTLE_MS = 400;
 const FIND_AGAIN_MS = 250;
 
-// Waits for all tabs at the same time. One after another could take longer
-// than the server waits for an answer.
-async function settle(tabIds) {
-  await new Promise((r) => setTimeout(r, SETTLE_MS));
-  await Promise.all(tabIds.map(async (id) => {
-    const tab = await browser.tabs.get(id).catch(() => null); // the action may have closed the tab
-    if (tab && tab.status === "loading") await waitForLoad(id);
-  }));
+async function finishLoading(tabId) {
+  const tab = await browser.tabs.get(tabId).catch(() => null); // the action may have closed the tab
+  if (tab && tab.status === "loading") await waitForLoad(tabId);
 }
 
 // Does an action and adds to its answer where it led, so Claude does not have to look:
@@ -254,24 +260,40 @@ async function withOutcome(before, action) {
   // Firefox shows the new tab. If Claude works in the background, go back to the user's tab.
   // Only once: after that it is the user who opens the new tab.
   const seen = new Set([before.id]);
+  let userTab = null;
   const onActivated = ({ tabId, previousTabId }) => {
     if (!tabIds.includes(tabId) || seen.has(tabId)) return;
     seen.add(tabId);
-    if (!previousTabId || previousTabId === before.id) return;
-    browser.tabs.update(previousTabId, { active: true }).catch(() => {}); // the user may have closed it
+    if (!tabIds.includes(previousTabId)) userTab = previousTabId; // else two new tabs opened at once
+    if (userTab) browser.tabs.update(userTab, { active: true }).catch(() => {}); // the user may have closed it
   };
   browser.tabs.onCreated.addListener(onCreated);
   browser.tabs.onActivated.addListener(onActivated);
-  let answer;
+  const lines = [];
   try {
-    answer = await action();
-    await settle(tabIds);
+    const { result, newTab } = await action();
+    lines.push(result);
+    await new Promise((r) => setTimeout(r, SETTLE_MS));
+    // All tabs load at the same time. One after another could take longer than the server waits.
+    const loads = tabIds.map(finishLoading);
+    // A link to a new tab that Firefox did not open (see clickNow in content.js).
+    if (newTab && isBlocked(newTab)) {
+      lines.push("The link was not opened: the user blocked this site in Fox Bridge.");
+    } else if (newTab && tabIds.length === 1) {
+      const tab = await browser.tabs.create({ url: newTab, active: false, windowId: before.windowId });
+      tabIds.push(tab.id);
+      seen.add(tab.id); // it opened in the background, so only the user can switch to it
+      loads.push(waitForLoad(tab.id));
+    }
+    await Promise.all(loads);
   } finally {
     browser.tabs.onCreated.removeListener(onCreated);
     browser.tabs.onActivated.removeListener(onActivated);
   }
-  const lines = [answer];
-  const place = (tab) => { const { title, url } = tabInfo(tab); return `${title} | ${url}`; };
+  const place = (tab) => {
+    const { title, url } = tabInfo(tab);
+    return `${title} | ${url.length > 80 ? url.slice(0, 77) + "..." : url}`; // long addresses waste space
+  };
   const after = await browser.tabs.get(before.id).catch(() => null);
   if (!after) lines.push("The tab is closed.");
   else if (after.url !== before.url) lines.push(`The tab is now at: ${place(after)}`);
@@ -282,6 +304,13 @@ async function withOutcome(before, action) {
   return lines.join("\n");
 }
 
+function orTimeout(promise, ms) {
+  const timeout = new Promise((_, reject) => {
+    setTimeout(() => reject(new Error("The page is still loading. Try again later, or take a screenshot.")), ms);
+  });
+  return Promise.race([promise, timeout]);
+}
+
 // Looks for elements, if asked again and again until something appears.
 // The search runs from here because the page may change to another one meanwhile.
 async function find({ tabId, query, wait = 0 }) {
@@ -289,11 +318,15 @@ async function find({ tabId, query, wait = 0 }) {
   const deadline = Date.now() + wait * 1000;
   while (true) {
     let answer, problem;
-    try { answer = await inPage(id, "find", { query, wait }); } catch (err) { problem = err; }
+    try {
+      const search = inPage(id, "find", { query, wait });
+      // Firefox runs scripts in a page only after its text has arrived, which may take forever.
+      answer = await (wait ? orTimeout(search, Math.max(deadline - Date.now(), 1000)) : search);
+    } catch (err) { problem = err; }
     if (answer?.found) return answer.text;
     if (Date.now() >= deadline) {
-      if (problem) throw problem;
-      return answer.text;
+      if (answer) return answer.text;
+      throw problem || new Error("The page has changed. Try again.");
     }
     await new Promise((r) => setTimeout(r, FIND_AGAIN_MS));
     await resolveTab(id); // stop at once if the tab is closed or shows a blocked site

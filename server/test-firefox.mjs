@@ -10,7 +10,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import WebSocket, { WebSocketServer } from "ws";
 import { callText, callTool, closeChats, freePort, newNonce, sleep, startChat, waitForStatus } from "./test-helpers.mjs";
 
@@ -62,8 +62,38 @@ const PAGES = {
     <form action="/paid" style="height: 300px"><input name="card" autofocus></form>`,
   "/frame-links": `<title>Frame links</title><style>body { margin: 0 }</style><iframe src="/links" width="300" height="200"></iframe>`,
   // The next page and the new tab never finish loading.
-  "/slow-tabs": `<title>Slow tabs</title><button onclick="window.open('/hangs'); location.href = '/hangs'">Both</button>
-    <button onclick="window.open('/hangs?close')">Closes itself</button>`,
+  "/slow-tabs": `<title>Slow tabs</title><a href="/hangs" target="_blank" onclick="location.href = '/hangs'">Both</a>
+    <a href="/hangs?close" target="_blank">Closes itself</a>`,
+  "/hangs-later": `<title>Hangs later</title><script>setTimeout(() => { location.href = "/hangs"; }, 300);</script>`,
+  "/new-tabs": `<title>New tabs</title><a href="/second" target="_blank" onclick="event.stopPropagation()">Stopped</a>
+    <a href="/second" target="_blank" onclick="event.preventDefault(); document.title = 'Own way'">Handled</a>
+    <a href="/second?${"long".repeat(200)}" target="_blank">Long address</a>
+    <button onclick="window.open('/second?1'); window.open('/second?2')">Two tabs</button>`,
+  "/widgets": `<title>Widgets</title><style>body { margin: 0 } input { box-sizing: border-box }</style>
+    <label style="position: relative; display: block; height: 40px"><span>I agree</span>
+      <input type="checkbox" onchange="document.title = 'agreed'" style="position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0"></label>
+    <div style="position: relative; height: 100px"><a href="#video" style="display: block; height: 100px">Video</a>
+      <i style="position: absolute; left: 45%; top: 40px; width: 10%; height: 20px; background: red"></i></div>
+    <div style="position: relative; height: 40px"><a href="#title" style="display: block; height: 40px">Card title</a>
+      <a href="#card" aria-label="Whole card" style="position: absolute; inset: 0"></a></div>
+    <div role="combobox" aria-label="Fruit" onclick="fruit.focus()"><input id="fruit" onkeydown="document.title = 'fruit ' + event.key"></div>
+    <div onclick="note.focus()"><div id="note" aria-label="Note" contenteditable="plaintext-only"></div></div>`,
+  "/editor": `<title>Editor</title><style>body { margin: 0 }</style>
+    <div contenteditable="true" aria-label="Letter"><a href="/second" style="display: block; height: 50px">A link</a> old text</div>`,
+  "/not-sent": `<title>Not sent</title><form action="/sent"><input aria-label="Street"><button disabled>Order</button></form>
+    <form action="/sent"><input aria-label="Phone"><input required><button>Call</button></form>`,
+  "/in-frame": `<title>In frame</title><iframe id="frame" src="/form"></iframe><script>addEventListener("load", () => frame.contentWindow.focus());</script>`,
+  "/unreachable": `<title>Unreachable</title><style>body { margin: 0 } .tiny { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }</style>
+    <button id="gone" onclick="document.title = 'clicked'">Goes away</button>
+    <div style="position: fixed; left: -300px; top: 0; width: 200px"><button onclick="document.title = 'clicked'">In closed menu</button></div>
+    <p>Settings <button class="tiny" onclick="document.title = 'tiny clicked'">Tiny</button></p>
+    <p><input class="tiny" type="radio" id="card" aria-label="Pay by card" onchange="document.title = 'card'"><label for="card">Card</label></p>
+    <button onclick="gone.style.display = 'none'">Hide it</button><button onclick="banner.hidden = false">Show banner</button>
+    <div id="banner" hidden style="position: fixed; inset: 0; background: white">Cookies</div>`,
+  "/locked": `<title>Locked</title><input aria-label="Amount" value="0" disabled><textarea aria-label="Contract" readonly>text</textarea>
+    <iframe src="/links" tabindex="0" title="Payment"></iframe>`,
+  "/blog": `<title>Blog</title><nav>Menu</nav><article>${"Long post. ".repeat(100)}</article>
+    <article>Related one</article><article>Related two</article>`,
   "/paid": "<title>Paid</title><h1>Paid</h1>",
   "/covered": `<title>Covered</title><style>body { margin: 0 }</style>
     <button onclick="document.title = 'bought'">Buy</button>
@@ -93,7 +123,8 @@ function startSite() {
       return res.write(`<!doctype html><title>Hangs</title>${query ? "<script>setTimeout(close, 1500)</script>" : ""}<p>Part`);
     }
     if (name === "/redirect") return res.writeHead(302, { location: decodeURIComponent(query) }).end();
-    const page = name === "/leads-to" ? `<title>Leads to</title><button onclick="location.href = decodeURIComponent(location.search.slice(1))">Go</button>` : PAGES[name];
+    const page = name === "/leads-to" ? `<title>Leads to</title><button onclick="location.href = decodeURIComponent(location.search.slice(1))">Go</button>
+      <a id="link" target="_blank">Tab</a><script>link.href = decodeURIComponent(location.search.slice(1))</script>` : PAGES[name];
     res.writeHead(page ? 200 : 404, { "content-type": "text/html; charset=utf-8" });
     res.end(`<!doctype html>${page || "not found"}`);
   });
@@ -140,8 +171,13 @@ function copyExtension(token, port) {
 async function startFirefox(extensionDir) {
   const profile = path.join(tempDir, "profile");
   fs.mkdirSync(profile);
+  // On popups.localhost the user has allowed popups.
+  const permissions = path.join(tempDir, "permissions");
+  fs.writeFileSync(permissions, `origin\tpopup\t1\thttp://${host.replace("localhost", "popups.localhost")}\n`);
   const prefs = {
     "dom.allow_scripts_to_close_windows": true, // for the page that closes its own tab
+    "dom.disable_open_during_load": true, // block popups like everyday Firefox; remote control turns this off
+    "permissions.manager.defaultsUrl": pathToFileURL(permissions).href,
     "extensions.webextensions.uuids": JSON.stringify({ [TEST_ID]: TEST_UUID }),
   };
   const lines = Object.entries(prefs).map(([name, value]) => `user_pref("${name}", ${JSON.stringify(value)});\n`);
@@ -454,6 +490,8 @@ test("reads all articles of a feed, but only the article of a post", async () =>
   assert.match(await use("read", { mode: "text" }), /First post[^]*Second post/);
   await open("/post");
   assert.doesNotMatch(await use("read", { mode: "text" }), /Menu/);
+  await open("/blog"); // a long post and short links to others
+  assert.doesNotMatch(await use("read", { mode: "text" }), /Menu|Related/);
 });
 
 test("says where an action led", async () => {
@@ -476,6 +514,113 @@ test("says where an action led", async () => {
   const tabId = Number.parseInt(await use("tabs", { action: "new", url: `http://${host}/links` }));
   const found = await use("read", { mode: "find", query: "Close this", tabId });
   assert.match(await use("act", { action: "click", ref: found.match(/ref_\d+/)[0], tabId }), /The tab is closed/);
+});
+
+test("opens links to a new tab although Firefox blocks popups", async () => {
+  const click = async (name) => use("act", { action: "click", ref: await refOf(name) });
+  await open("/new-tabs");
+  const long = await click("Long address");
+  assert.match(long, /Opened a new tab: \d+ \| Second \| http:/);
+  assert.ok(long.split("\n").at(-1).length < 150, long);
+  const stopped = await click("Stopped");
+  assert.match(stopped, /Opened a new tab: \d+ \| Second/);
+  assert.doesNotMatch(await click("Handled"), /new tab/);
+  assert.equal(await title(), "Own way");
+  await use("act", { action: "key", key: "Enter", ref: await refOf("Stopped") });
+  const list = await use("tabs", { action: "list" });
+  const tabs = list.split("\n").filter((line) => line.includes("| Second |"));
+  assert.equal(tabs.length, 3, list);
+  for (const line of tabs) await use("tabs", { action: "close", tabId: Number.parseInt(line) });
+});
+
+test("the user stays on their tab when a page may open popups", async () => {
+  await open("/");
+  const url = `http://${host.replace("localhost", "popups.localhost")}/new-tabs`;
+  const tabId = Number.parseInt(await use("tabs", { action: "new", url }));
+  const found = await use("read", { mode: "find", query: "Two tabs", tabId });
+  const answer = await use("act", { action: "click", ref: found.match(/ref_\d+/)[0], tabId });
+  const opened = [...answer.matchAll(/Opened a new tab: (\d+)/g)].map((match) => Number(match[1]));
+  assert.equal(opened.length, 2, answer);
+  assert.match(await use("tabs", { action: "list", query: "Start" }), /\*/);
+  for (const id of [...opened, tabId]) await use("tabs", { action: "close", tabId: id });
+});
+
+test("find answers in time on a page that never finishes loading", async () => {
+  const tabId = Number.parseInt(await use("tabs", { action: "new", url: `http://${host}/hangs-later` }));
+  await sleep(1000);
+  const started = Date.now();
+  assert.match(await callText(chat, "read", { mode: "find", query: "Never", wait: 2, tabId }), /still loading/);
+  assert.ok(Date.now() - started < 5000);
+  await use("tabs", { action: "close", tabId });
+});
+
+test("clicks elements under a layer that belongs to them", async () => {
+  await open("/widgets");
+  await use("act", { action: "click", ref: await refOf("I agree") });
+  assert.equal(await title(), "agreed");
+  assert.match(await use("act", { action: "click", ref: await refOf("Video") }), /now at: .*#video/);
+  // A card made of layers: another link lies over all of the title.
+  assert.match(await use("act", { action: "click", ref: await refOf("Card title") }), /now at: .*#title/);
+});
+
+test("does not click what a user cannot reach", async () => {
+  await open("/unreachable");
+  const click = async (ref) => callText(chat, "act", { action: "click", ref });
+  const [gone, menu, tiny, card] = [await refOf("Goes away"), await refOf("In closed menu"), await refOf("Tiny"), await refOf("Pay by card")];
+  await click(await refOf("Hide it"));
+  assert.match(await click(gone), /^Error: Not clicked: .* hidden/);
+  assert.match(await click(menu), /^Error: Not clicked: .* outside/);
+  assert.equal(await title(), "Unreachable");
+  // Tiny elements are for screen readers or stand behind a label. They work until something covers the place.
+  await click(tiny);
+  assert.equal(await title(), "tiny clicked");
+  await click(card);
+  assert.equal(await title(), "card");
+  await click(await refOf("Show banner"));
+  assert.match(await click(tiny), /^Error: Not clicked: .* covered/);
+  assert.match(await click(card), /^Error: Not clicked: .* covered/);
+});
+
+test("does not change locked fields or act on a frame by its ref", async () => {
+  await open("/locked");
+  for (const name of ["Amount", "Contract"]) {
+    assert.match(await callText(chat, "act", { action: "type", ref: await refOf(name), text: "9" }), /^Error: Not typed/);
+  }
+  const frame = await refOf("Payment");
+  for (const args of [{ action: "click" }, { action: "key", key: "Enter" }]) {
+    assert.match(await callText(chat, "act", { ...args, ref: frame }), /^Error: .*frame/);
+  }
+});
+
+test("finds the field that takes keys and text", async () => {
+  await open("/widgets");
+  const wrapper = (await use("read", { mode: "elements" })).match(/(ref_\d+) combobox/)[1];
+  await use("act", { action: "click", ref: wrapper });
+  await use("act", { action: "key", key: "ArrowDown", ref: wrapper });
+  assert.equal(await title(), "fruit ArrowDown");
+
+  // The focused editor is inside something else that can be clicked.
+  await use("act", { action: "click", ref: (await use("read", { mode: "elements" })).match(/(ref_\d+) \S+ ""\n?$/)?.[1] ?? await refOf("Note") });
+  assert.match(await use("act", { action: "type", text: "hello" }), /hello/);
+
+  await open("/editor");
+  await use("act", { action: "type", text: "new text", clear: true, x: 20, y: 20 });
+  assert.match(await use("read", { mode: "text" }), /\n\nnew text$/);
+});
+
+test("says when Enter did not send the form", async () => {
+  await open("/not-sent");
+  for (const name of ["Street", "Phone"]) {
+    const answer = await use("act", { action: "key", key: "Enter", ref: await refOf(name) });
+    assert.match(answer, /form was not sent/);
+  }
+  assert.equal(await title(), "Not sent");
+});
+
+test("does not say that a key went into a frame", async () => {
+  await open("/in-frame");
+  await sleep(300);
+  assert.match(await callText(chat, "act", { action: "key", key: "Enter" }), /^Error: .*frame/);
 });
 
 test("a new tab that Claude opens with a click does not take the user away", async () => {
@@ -571,6 +716,8 @@ test("blocks the sites from the popup, with their subdomains", async () => {
   // A click may lead there too. The answer must not show the title or the address.
   const leads = `http://${host}/leads-to?${encodeURIComponent(secret("private.localhost"))}`;
   const tabId = Number.parseInt(await use("tabs", { action: "new", url: leads }));
+  const link = (await use("read", { mode: "find", query: "Tab", tabId })).match(/ref_\d+/)[0];
+  assert.match(await use("act", { action: "click", ref: link, tabId }), /not opened: the user blocked this site/);
   const answer = await use("act", { action: "click", x: 20, y: 20, tabId });
   assert.match(answer, /The tab is now at: \(blocked site\) \| $/);
 

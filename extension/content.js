@@ -32,7 +32,7 @@ if (!window.__foxBridge) {
     "a[href]", "button", "input:not([type=hidden])", "select", "textarea", "summary",
     "[role=button]", "[role=link]", "[role=checkbox]", "[role=radio]", "[role=tab]",
     "[role=menuitem]", "[role=option]", "[role=switch]", "[role=textbox]", "[role=combobox]",
-    "[contenteditable=''], [contenteditable=true]", "[onclick]", "[tabindex]:not([tabindex='-1'])",
+    "[contenteditable=''], [contenteditable=true], [contenteditable=plaintext-only]", "[onclick]", "[tabindex]:not([tabindex='-1'])",
   ].join(",");
 
   function isVisible(el) {
@@ -100,16 +100,22 @@ if (!window.__foxBridge) {
 
   // The element that Claude means: by ref, by coordinates, or the focused one.
   function targetOf({ ref, x, y }) {
-    if (ref) return byRef(ref);
-    if (x === undefined || y === undefined) return document.activeElement;
-    const el = document.elementFromPoint(x, y);
+    const byPoint = x !== undefined && y !== undefined;
+    const el = ref ? byRef(ref) : byPoint ? document.elementFromPoint(x, y) : document.activeElement || document.body;
     if (!el) throw new Error(`Nothing at (${x}, ${y})`);
     if (el.tagName === "IFRAME") throw new Error("This part is a separate page in a frame. Fox Bridge cannot act inside it.");
     return el;
   }
 
   // An icon inside a button counts as the button.
-  const controlOf = (el) => el?.closest(INTERACTIVE) || el;
+  const controlOf = (el) => el.closest(INTERACTIVE) || el;
+
+  // The text field at this element, or null. A link inside an editor belongs to the editor.
+  function fieldOf(el) {
+    if (!el.isContentEditable) return el.closest("input, textarea, select");
+    while (el.parentElement?.isContentEditable) el = el.parentElement;
+    return el;
+  }
 
   function header() {
     return `Page: ${document.title}\nURL: ${location.href}\n`;
@@ -141,9 +147,12 @@ if (!window.__foxBridge) {
   }
 
   function getPageText({ max_chars = 50000 }) {
-    // A page with one article is a post. A page with many is a feed, so read them all.
-    const articles = document.querySelectorAll("article:not(article article)");
-    const root = document.querySelector("main, [role=main]") || (articles.length === 1 ? articles[0] : document.body);
+    // One article with most of the text is a post, maybe with short links to others.
+    // Many articles are a feed, so read the whole page.
+    const articles = [...document.querySelectorAll("article:not(article article)")];
+    const sizes = articles.map((el) => el.innerText.length);
+    const post = articles.find((el, i) => sizes[i] > 0 && sizes[i] >= 0.8 * sizes.reduce((sum, size) => sum + size));
+    const root = document.querySelector("main, [role=main]") || post || document.body;
     const body = (root.innerText || "").replace(/\n{3,}/g, "\n\n").trim();
     return header() + "\n" + body.slice(0, max_chars);
   }
@@ -153,21 +162,65 @@ if (!window.__foxBridge) {
     el.dispatchEvent(new Ctor(type, { bubbles: true, cancelable: true, view: window, clientX: x, clientY: y, button: 0 }));
   }
 
-  // Finds where a user could click the element. A link on two lines has two boxes.
-  // Fails if something else, like a cookie banner, covers all of them.
-  function clickPoint(el) {
-    let cover = null;
-    for (const r of el.getClientRects()) {
-      if (r.width <= 1 || r.height <= 1) continue; // hidden on purpose, for example under a styled checkbox
-      const x = r.left + r.width / 2, y = r.top + r.height / 2;
-      const top = document.elementFromPoint(x, y);
-      // A click on the label of a checkbox also reaches the checkbox.
-      if (!top || el.contains(top) || top.contains(el) || top.closest("label")?.control === el) return { x, y };
-      cover ??= top;
+  // A click on a label also reaches its checkbox, and the checkbox may lie over the label.
+  const reaches = (top, el) => el.contains(top) || top.contains(el)
+    || top.closest("label")?.control === el || el.closest("label")?.control === top;
+
+  // Is this a banner or a dialog over the element? Cards on many sites consist of layers,
+  // for example a link over the whole card. Such a layer is a part of the page and may be there.
+  function isOverlay(top, el) {
+    for (let part = top; part && !part.contains(el); part = part.parentElement) {
+      if (/fixed|sticky/.test(getComputedStyle(part).position)) return true;
+      if (part.matches("dialog, [role=dialog], [role=alertdialog], [aria-modal=true]")) return true;
     }
-    if (cover) throw new Error(`Not clicked: ${describe(el)} is covered by ${describe(controlOf(cover))}. Close or move that first.`);
+    return false;
+  }
+
+  // Finds where a user could click the element: in the middle, or closer to a corner
+  // if there is an icon in the middle. A link on two lines has two boxes.
+  // Fails if a user could not click it, for example under a cookie banner or in a closed menu.
+  const PLACES = [[0.5, 0.5], [0.2, 0.2], [0.8, 0.2], [0.2, 0.8], [0.8, 0.8]];
+  function clickPoint(el) {
+    const all = [...el.getClientRects()];
+    if (!all.length || getComputedStyle(el).visibility !== "visible") {
+      throw new Error(`Not clicked: ${describe(el)} is hidden now. Read the page again.`);
+    }
+    const boxes = all.filter((r) => r.width > 1 && r.height > 1);
+    let cover = null;
+    for (const r of boxes) {
+      for (const [across, down] of PLACES) {
+        const x = r.left + r.width * across, y = r.top + r.height * down;
+        const top = document.elementFromPoint(x, y);
+        if (top && (reaches(top, el) || !isOverlay(top, el))) return { x, y };
+        cover ??= top;
+      }
+    }
+    // Pages hide a real checkbox or make it tiny, and the user clicks its label or what is around it.
+    const shown = el.labels?.[0] || (boxes.length ? null : el.parentElement);
+    if (shown && shown !== document.body) clickPoint(shown);
+    else if (cover) throw new Error(`Not clicked: ${describe(el)} is covered by ${describe(controlOf(cover))}. Close or move that first.`);
+    else if (boxes.length) throw new Error(`Not clicked: ${describe(el)} is outside of the window. Open the menu or panel that contains it first.`);
     const r = el.getBoundingClientRect();
     return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  }
+
+  // Firefox takes a click from an extension for a popup attempt and does not open a new tab.
+  // So remember the address of such a link, and background.js opens it.
+  let newTab = null;
+
+  function clickNow(el, x, y) {
+    let event = null;
+    const remember = (e) => { event = e; };
+    window.addEventListener("click", remember, { capture: true, once: true });
+    if (el.click) el.click();
+    else mouse(el, "click", x, y); // SVG elements have no click()
+    window.removeEventListener("click", remember, true);
+    if (!event || event.defaultPrevented) return; // the page did something else
+    const link = el.closest("a[href], area[href]");
+    if (!link || link.download || !/^https?:/.test(link.href)) return;
+    const target = link.target || document.querySelector("base[target]")?.target || "_self";
+    const known = /^_(self|parent|top)$/i.test(target) || document.querySelector(`iframe[name="${CSS.escape(target)}"]`);
+    if (!known) newTab = link.href;
   }
 
   function click({ ref, x, y }) {
@@ -185,16 +238,16 @@ if (!window.__foxBridge) {
     if (el.focus) el.focus();
     mouse(el, "pointerup", x, y);
     mouse(el, "mouseup", x, y);
-    if (el.click) el.click();
-    else mouse(el, "click", x, y); // SVG elements have no click()
+    clickNow(el, x, y);
     return "Clicked " + describe(el);
   }
 
   function type({ text, ref, x, y, clear }) {
     const target = targetOf({ ref, x, y });
-    const el = ref ? target : controlOf(target);
-    if (!el || el === document.body) throw new Error("No field is focused. Give a ref.");
+    const el = x !== undefined && !ref ? fieldOf(target) || target : target;
+    if (el === document.body) throw new Error("No field is focused. Give a ref.");
     if (el.type === "password") throw new Error("Fox Bridge does not type into password fields.");
+    if (el.matches(":disabled") || el.readOnly) throw new Error(`Not typed: ${describe(el)} cannot be changed by a user.`);
     el.focus();
     if (el.tagName === "INPUT" || el.tagName === "TEXTAREA") {
       // Use the native setter so frameworks like React notice the change.
@@ -248,17 +301,20 @@ if (!window.__foxBridge) {
 
   function pressKey({ key, ref, x, y }) {
     if (ref || (x !== undefined && y !== undefined)) {
-      const wanted = controlOf(targetOf({ ref, x, y }));
+      const target = targetOf({ ref, x, y });
+      const wanted = fieldOf(target) || controlOf(target);
       const before = document.activeElement;
       wanted.focus();
       // The element must take the focus, or give it to a field inside it. Otherwise
       // the key would go to the field that had the focus before, maybe in another form.
+      // Exception: Claude chose a control, like a combobox, whose field has the focus already.
       const now = document.activeElement;
-      if (now !== wanted && (now === before || !wanted.contains(now))) {
+      const alreadyInside = now === before && ref && wanted === target && wanted.matches(INTERACTIVE);
+      if (now !== wanted && !(wanted.contains(now) && (now !== before || alreadyInside))) {
         throw new Error(`Not pressed: ${describe(wanted)} cannot take keys.`);
       }
     }
-    const el = document.activeElement || document.body;
+    const el = targetOf({}); // the focused element
     const base = key.replace(/^Shift\+/, "");
     const keyCode = KEY_CODES[base] || (base.length === 1 ? base.toUpperCase().charCodeAt(0) : 0);
     const opts = {
@@ -280,12 +336,16 @@ if (!window.__foxBridge) {
       action = " (the page handled it)";
     } else if (key === "Enter" && el.tagName === "INPUT" && el.form) {
       // Like a real Enter: click the form's submit button, or submit the form.
+      let sent = false;
+      const onSubmit = () => { sent = true; };
+      window.addEventListener("submit", onSubmit, true);
       const submit = el.form.querySelector("button:not([type]), button[type=submit], input[type=submit]");
       if (submit) submit.click();
       else el.form.requestSubmit();
-      action = " (form submitted)";
+      window.removeEventListener("submit", onSubmit, true);
+      action = sent ? " (form submitted)" : " (the form was not sent: its button is disabled, or a field is empty or wrong)";
     } else if (key === "Enter" && (el.tagName === "A" || el.tagName === "BUTTON")) {
-      el.click();
+      clickNow(el);
       action = " (clicked)";
     } else if (key === "Tab" || key === "Shift+Tab") {
       const next = focusNext(el, key === "Shift+Tab");
@@ -363,7 +423,9 @@ if (!window.__foxBridge) {
     try {
       // The background script checked this host. The page may have changed since then.
       if (msg.host !== location.host) throw new Error("The page has changed. Try again.");
-      return Promise.resolve({ result: handlers[msg.method](msg.params || {}) });
+      newTab = null;
+      const result = handlers[msg.method](msg.params || {});
+      return Promise.resolve({ result, newTab });
     } catch (err) {
       return Promise.resolve({ error: String(err.message || err) });
     }

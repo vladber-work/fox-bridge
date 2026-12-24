@@ -18,7 +18,7 @@ let port, token, chatA, chatB;
 
 // Connects and goes through the handshake. Returns the outcome and the open socket.
 // "answer" can replace the normal proof, to act like an attacker.
-function connect(origin, key, answer, nonce = newNonce()) {
+function connect(origin, key, answer, nonce = newNonce(), version = "0.5.3") {
   return new Promise((resolve) => {
     const ws = new WebSocket(`ws://127.0.0.1:${port}`, origin ? { origin } : {});
     ws.on("open", () => ws.send(JSON.stringify({ type: "hello", nonce })));
@@ -26,7 +26,7 @@ function connect(origin, key, answer, nonce = newNonce()) {
       const msg = JSON.parse(raw);
       if (msg.type === "challenge") {
         const proof = answer ? answer(msg) : makeProof(key, "client", nonce, msg.nonce);
-        return ws.send(JSON.stringify({ type: "proof", proof }));
+        return ws.send(JSON.stringify({ type: "proof", proof, version }));
       }
       ws.off("message", onMessage);
       resolve({ outcome: msg.type, ws });
@@ -247,4 +247,19 @@ test("tells that an old extension must be updated", async () => {
   ws.on("open", () => ws.send(JSON.stringify({ type: "hello", token })));
   assert.equal(await new Promise((resolve) => ws.on("close", resolve)), 4003);
   assert.match(await callText(chatB, "status"), /extension is too old/);
+
+  // Extensions before 0.5.3 connect, but ignore some options, like the ref of a key.
+  const old = await connect("moz-extension://test", token, undefined, newNonce(), null);
+  assert.equal(old.outcome, "welcome");
+  assert.match(await callText(chatB, "act", { action: "key", key: "Enter", ref: "ref_1" }), /extension is too old/);
+  await connectExtension();
+  assert.match(await callText(chatB, "status"), /^Connected/);
+});
+
+test("rejects half of a place and a negative offset", async () => {
+  await connectExtension();
+  for (const args of [{ action: "type", text: "9", x: 250 }, { action: "key", key: "Enter", y: 5 }]) {
+    assert.match(await callText(chatB, "act", args), /Give both x and y/);
+  }
+  assert.match(await callText(chatB, "read", { mode: "elements", offset: -5 }), /offset/);
 });

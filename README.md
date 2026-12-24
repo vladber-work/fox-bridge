@@ -125,7 +125,7 @@ On other systems, copy the key from `~/.fox-bridge/token`, paste it into the pop
 
 ### Updating
 
-Server 0.4.0 and extension 0.3.0 changed how they connect, so update both together and restart every Claude app.
+Update the server and the extension together, and restart every Claude app. Server 0.6.0 needs extension 0.5.3 or newer.
 
 ### Try it
 
@@ -182,10 +182,11 @@ Page text, tab titles, URLs and screenshots that Claude asks for are sent to Cla
 ## Limits and known issues
 
 * Clicks and key presses are synthetic. Some sites, especially ones with bot protection, may ignore them.
+* Firefox blocks windows that a page opens with a script after such a click, like many "Sign in with" windows, and Claude does not notice it. Click there yourself, or allow popups for the site. Links to a new tab work: the extension opens them in the background.
 * Extensions cannot run on Firefox's own pages (`about:...`) or on addons.mozilla.org.
 * A screenshot shows only the visible part of a page.
 * Firefox slows down some work in background tabs, so a few sites may load or animate slowly there.
-* Content inside iframes and Shadow DOM (used by some web components) is not read.
+* Content inside iframes and Shadow DOM (used by some web components) is not read, and Claude cannot click or type there.
 * Some sites replace a field when it gets focus (Wikipedia search, for example). Find the element again after the first click.
 * The server must run on the same computer as Firefox. Claude on the web cannot use it.
 
@@ -199,7 +200,7 @@ Ask Claude for the Fox Bridge status. It tells what is wrong:
 | Port is used by another program | Close that program, or choose another port with `FOX_BRIDGE_PORT` |
 | Uses a different key or an older version | Restart all Claude apps and use the same `FOX_BRIDGE_HOME` in each |
 | The user blocked this site | Remove the site from the list in the popup if Claude should use it |
-| Extension is too old | Install extension 0.3.0 or newer |
+| Extension is too old | Install extension 0.5.3 or newer |
 
 If Claude says that the server failed to start, look for "key file is empty or damaged" in the server log. Delete the key file and restart Claude to get a new key.
 
