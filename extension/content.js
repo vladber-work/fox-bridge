@@ -110,14 +110,6 @@ if (!window.__foxBridge) {
   // An icon inside a button counts as the button.
   const controlOf = (el) => el?.closest(INTERACTIVE) || el;
 
-  // For the permission question.
-  function describeTarget(params) {
-    const el = controlOf(targetOf(params));
-    if (!el || el === document.body) return "the page";
-    const link = el.tagName === "A" ? ` (${clean(el.href, 200)})` : "";
-    return `${roleOf(el)} ${JSON.stringify(nameOf(el))}${link}`;
-  }
-
   function header() {
     return `Page: ${document.title}\nURL: ${location.href}\n`;
   }
@@ -359,7 +351,6 @@ if (!window.__foxBridge) {
 
   const handlers = {
     get_page_text: getPageText, read_page: readPage, find, click, type, press_key: pressKey, scroll,
-    describe_target: describeTarget,
   };
 
   browser.runtime.onMessage.addListener((msg) => {

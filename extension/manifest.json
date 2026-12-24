@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Fox Bridge",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Unofficial. Lets a local AI assistant program on your own computer control Firefox tabs: open pages, read them, click and type.",
   "browser_specific_settings": {
     "gecko": {
@@ -21,12 +21,6 @@
     "default_title": "Fox Bridge",
     "default_popup": "popup.html",
     "default_icon": "icons/icon.svg"
-  },
-  "sidebar_action": {
-    "default_title": "Fox Bridge",
-    "default_panel": "panel.html",
-    "default_icon": "icons/icon.svg",
-    "open_at_install": false
   },
   "icons": {
     "48": "icons/icon.svg",
