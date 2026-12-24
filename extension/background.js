@@ -148,15 +148,8 @@ connect();
 
 // ---------- Blocked sites ----------
 
-// A blocked site covers its subdomains: "bank.com" also blocks "my.bank.com".
-function isBlocked(url) {
-  let host;
-  try { host = new URL(url).hostname.replace(/\.$/, ""); } catch { return false; } // "bank.com." is the same site
-  return blockedSites.some((site) => host === site || host.endsWith("." + site));
-}
-
 function checkAllowed(url) {
-  if (isBlocked(url)) throw new Error("The user blocked this site in Fox Bridge. Do not try to open or read it in another way. Use a new tab for other sites.");
+  if (isBlocked(url, blockedSites)) throw new Error("The user blocked this site in Fox Bridge. Do not try to open or read it in another way. Use a new tab for other sites.");
 }
 
 // ---------- Commands ----------
@@ -215,7 +208,7 @@ function normalizeUrl(url) {
 
 // Titles and addresses can be private too ("Inbox (3)"), so hide them for blocked sites.
 function tabInfo(t) {
-  const blocked = isBlocked(t.url);
+  const blocked = isBlocked(t.url, blockedSites);
   return {
     id: t.id,
     title: blocked ? "(blocked site)" : t.title,
@@ -229,12 +222,13 @@ function tabInfo(t) {
 async function inPage(tabId, method, params) {
   const tab = await resolveLoadedTab(tabId);
   try {
+    await browser.tabs.executeScript(tab.id, { file: "blocked.js" });
     await browser.tabs.executeScript(tab.id, { file: "content.js" });
   } catch (err) {
     throw new Error(`Firefox does not allow extensions on this page (${tab.url}). ${err.message}`);
   }
   const send = async () => {
-    const reply = await browser.tabs.sendMessage(tab.id, { foxBridge: true, method, params, host: new URL(tab.url).host });
+    const reply = await browser.tabs.sendMessage(tab.id, { foxBridge: true, method, params, host: new URL(tab.url).host, blockedSites });
     if (reply && reply.error) throw new Error(reply.error);
     return reply || {}; // no reply: the page is gone
   };
@@ -255,16 +249,16 @@ async function finishLoading(tabId) {
 // Does an action and adds to its answer where it led, so Claude does not have to look:
 // another address, a new tab, or a closed tab.
 async function withOutcome(before, action) {
-  const tabIds = [before.id]; // and the tabs that it opens
-  const onCreated = (tab) => { if (tab.openerTabId === before.id) tabIds.push(tab.id); };
+  const tabIds = new Set([before.id]); // and the tabs that it opens
+  const onCreated = (tab) => { if (tab.openerTabId === before.id) tabIds.add(tab.id); };
   // Firefox shows the new tab. If Claude works in the background, go back to the user's tab.
   // Only once: after that it is the user who opens the new tab.
   const seen = new Set([before.id]);
   let userTab = null;
   const onActivated = ({ tabId, previousTabId }) => {
-    if (!tabIds.includes(tabId) || seen.has(tabId)) return;
+    if (!tabIds.has(tabId) || seen.has(tabId)) return;
     seen.add(tabId);
-    if (!tabIds.includes(previousTabId)) userTab = previousTabId; // else two new tabs opened at once
+    if (!tabIds.has(previousTabId)) userTab = previousTabId; // else two new tabs opened at once
     if (userTab) browser.tabs.update(userTab, { active: true }).catch(() => {}); // the user may have closed it
   };
   browser.tabs.onCreated.addListener(onCreated);
@@ -275,13 +269,16 @@ async function withOutcome(before, action) {
     lines.push(result);
     await new Promise((r) => setTimeout(r, SETTLE_MS));
     // All tabs load at the same time. One after another could take longer than the server waits.
-    const loads = tabIds.map(finishLoading);
+    const loads = [...tabIds].map(finishLoading);
     // A link to a new tab that Firefox did not open (see clickNow in content.js).
-    if (newTab && isBlocked(newTab)) {
+    const missing = newTab && tabIds.size === 1;
+    if (missing && isBlocked(newTab, blockedSites)) {
       lines.push("The link was not opened: the user blocked this site in Fox Bridge.");
-    } else if (newTab && tabIds.length === 1) {
-      const tab = await browser.tabs.create({ url: newTab, active: false, windowId: before.windowId });
-      tabIds.push(tab.id);
+    } else if (missing) {
+      // With an opener the new tab stays in the same container, so the user is signed in there too.
+      const opener = await browser.tabs.get(before.id).catch(() => null); // the click may have closed it
+      const tab = await browser.tabs.create({ url: newTab, active: false, windowId: before.windowId, openerTabId: opener?.id });
+      tabIds.add(tab.id);
       seen.add(tab.id); // it opened in the background, so only the user can switch to it
       loads.push(waitForLoad(tab.id));
     }
@@ -297,7 +294,7 @@ async function withOutcome(before, action) {
   const after = await browser.tabs.get(before.id).catch(() => null);
   if (!after) lines.push("The tab is closed.");
   else if (after.url !== before.url) lines.push(`The tab is now at: ${place(after)}`);
-  for (const id of tabIds.slice(1)) {
+  for (const id of [...tabIds].slice(1)) {
     const tab = await browser.tabs.get(id).catch(() => null);
     if (tab) lines.push(`Opened a new tab: ${id} | ${place(tab)}`);
   }

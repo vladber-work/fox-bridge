@@ -61,6 +61,11 @@ if (!window.__foxBridge) {
     return tag;
   }
 
+  // Addresses can be private, so hide them for blocked sites, like in the list of tabs.
+  let blockedSites = []; // comes with every command
+  const BLOCKED = "(blocked site)";
+  const addressOf = (url) => (isBlocked(url, blockedSites) ? BLOCKED : url);
+
   const clean = (s, max = 80) => (s || "").replace(/\s+/g, " ").trim().slice(0, max);
 
   function nameOf(el) {
@@ -91,7 +96,7 @@ if (!window.__foxBridge) {
       parts.push(`options=${JSON.stringify([...el.options].slice(0, 15).map((o) => clean(o.text, 30)))}`);
     }
     if (el.isContentEditable && clean(el.innerText)) parts.push(`text=${JSON.stringify(clean(el.innerText, 60))}`);
-    if (el.tagName === "A") parts.push(`href=${clean(el.href, 100)}`);
+    if (el.tagName === "A") parts.push(`href=${clean(addressOf(el.href), 100)}`);
     if (el.tagName === "IFRAME" && frameAddress(el)) parts.push(`src=${shortAddress(el)}`);
     if (el.disabled) parts.push("disabled");
     const r = el.getBoundingClientRect();
@@ -103,7 +108,11 @@ if (!window.__foxBridge) {
   // A frame shows another page, and this script does not see inside it.
   // But Claude can open the address of the frame in a tab of its own.
 
-  const frameAddress = (frame) => (/^https?:/.test(frame.src) ? frame.src : "");
+  // With an empty src, frame.src is the address of this page. With srcdoc, Firefox ignores src.
+  function frameAddress(frame) {
+    if (frame.hasAttribute("srcdoc") || !frame.getAttribute("src")?.trim()) return "";
+    return /^https?:/.test(frame.src) ? addressOf(frame.src) : "";
+  }
 
   // Addresses of ads can have thousands of characters. A cut one does not work, so say how to get it.
   function shortAddress(frame) {
@@ -112,17 +121,17 @@ if (!window.__foxBridge) {
   }
 
   // Without tiny ones, which pages use to count visitors.
-  function bigFrames() {
-    return [...document.querySelectorAll("iframe")].filter((frame) => {
-      const r = frame.getBoundingClientRect();
-      return r.width >= 100 && r.height >= 50 && isVisible(frame);
-    });
+  function isBigFrame(frame) {
+    const r = frame.getBoundingClientRect();
+    return r.width >= 100 && r.height >= 50 && isVisible(frame);
   }
 
+  const isListed = (el) => (el.tagName === "IFRAME" ? isBigFrame(el) : isVisible(el));
+
   function framesNote() {
-    const frames = bigFrames().filter(frameAddress).slice(0, 5);
+    const frames = [...document.querySelectorAll("iframe")].filter((el) => isBigFrame(el) && frameAddress(el)).slice(0, 5);
     if (!frames.length) return "";
-    const lines = frames.map((frame) => `${JSON.stringify(nameOf(frame))} ${shortAddress(frame)}`);
+    const lines = frames.map((frame) => `${refFor(frame)} ${JSON.stringify(nameOf(frame))} ${shortAddress(frame)}`);
     return ["Frames, not included here. To use one, open its address in a new tab:", ...lines].join("\n") + "\n";
   }
 
@@ -133,8 +142,9 @@ if (!window.__foxBridge) {
     if (!el) throw new Error(`Nothing at (${x}, ${y})`);
     if (el.tagName === "IFRAME") {
       const address = frameAddress(el);
-      throw new Error("This part is a separate page in a frame. Fox Bridge cannot act inside it."
-        + (address && ` Open its address in a new tab instead: ${address}`));
+      const hint = address === BLOCKED ? " The user blocked its site in Fox Bridge."
+        : address && ` Open its address in a new tab instead: ${address}`;
+      throw new Error("This part is a separate page in a frame. Fox Bridge cannot act inside it." + hint);
     }
     return el;
   }
@@ -154,9 +164,7 @@ if (!window.__foxBridge) {
   }
 
   function readPage({ max_items = 300, offset = 0 }) {
-    const frames = new Set(bigFrames());
-    const els = [...document.querySelectorAll(INTERACTIVE + ",h1,h2,h3,iframe")]
-      .filter((el) => (el.tagName === "IFRAME" ? frames.has(el) : isVisible(el)));
+    const els = [...document.querySelectorAll(INTERACTIVE + ",h1,h2,h3,iframe")].filter(isListed);
     const lines = [
       ...(offset ? [] : scrollAreas()).map((el) => `${refFor(el)} scroll area ${JSON.stringify(nameOf(el))}`),
       ...els.slice(offset, offset + max_items).map(describe),
@@ -169,7 +177,7 @@ if (!window.__foxBridge) {
   function find({ query, wait }) {
     const q = query.toLowerCase();
     const matches = (el) => `${roleOf(el)} ${nameOf(el)} ${el.getAttribute("placeholder") || ""}`.toLowerCase().includes(q);
-    let found = [...document.querySelectorAll(INTERACTIVE)].filter((el) => isVisible(el) && matches(el));
+    let found = [...document.querySelectorAll(INTERACTIVE + ",iframe")].filter((el) => isListed(el) && matches(el));
     if (found.length === 0) {
       // Fall back to any small element with matching text.
       found = [...document.body.querySelectorAll("*")].filter(
@@ -202,10 +210,12 @@ if (!window.__foxBridge) {
 
   // Is this a banner or a dialog over the element? Cards on many sites consist of layers,
   // for example a link over the whole card. Such a layer is a part of the page and may be there.
+  // The dark layer around an open dialog often contains the dialog.
+  const DIALOG = "dialog, [role=dialog], [role=alertdialog], [aria-modal=true]";
   function isOverlay(top, el) {
     for (let part = top; part && !part.contains(el); part = part.parentElement) {
       if (/fixed|sticky/.test(getComputedStyle(part).position)) return true;
-      if (part.matches("dialog, [role=dialog], [role=alertdialog], [aria-modal=true]")) return true;
+      if (part.matches(DIALOG) || [...part.querySelectorAll(DIALOG)].some(isVisible)) return true;
     }
     return false;
   }
@@ -216,12 +226,18 @@ if (!window.__foxBridge) {
   const PLACES = [[0.5, 0.5], [0.2, 0.2], [0.8, 0.2], [0.2, 0.8], [0.8, 0.8]];
   function clickPoint(el) {
     const all = [...el.getClientRects()];
-    if (!all.length || getComputedStyle(el).visibility !== "visible") {
+    const { visibility, pointerEvents } = getComputedStyle(el);
+    const label = el.labels?.[0];
+    // Some closed menus stay in their place, but are transparent and let clicks through.
+    const closed = pointerEvents === "none" && !el.checkVisibility({ opacityProperty: true });
+    if (!all.length || visibility !== "visible" || (closed && !label)) {
       throw new Error(`Not clicked: ${describe(el)} is hidden now. Read the page again.`);
     }
-    const boxes = all.filter((r) => r.width > 1 && r.height > 1);
+    const boxes = closed ? [] : all.filter((r) => r.width > 1 && r.height > 1);
+    // A tiny element right in <body> has nothing around it to check, so check its own place.
+    const inBody = !boxes.length && !label && el.parentElement === document.body;
     let cover = null;
-    for (const r of boxes) {
+    for (const r of inBody ? all : boxes) {
       for (const [across, down] of PLACES) {
         const x = r.left + r.width * across, y = r.top + r.height * down;
         const top = document.elementFromPoint(x, y);
@@ -230,7 +246,7 @@ if (!window.__foxBridge) {
       }
     }
     // Pages hide a real checkbox or make it tiny, and the user clicks its label or what is around it.
-    const shown = el.labels?.[0] || (boxes.length ? null : el.parentElement);
+    const shown = label || (boxes.length ? null : el.parentElement);
     if (shown && shown !== document.body) clickPoint(shown);
     else if (cover) throw new Error(`Not clicked: ${describe(el)} is covered by ${describe(controlOf(cover))}. Close or move that first.`);
     else if (boxes.length) throw new Error(`Not clicked: ${describe(el)} is outside of the window. Open the menu or panel that contains it first.`);
@@ -276,12 +292,16 @@ if (!window.__foxBridge) {
     return "Clicked " + describe(el);
   }
 
+  // Inputs that are not fields: text would change their name or do nothing.
+  const NOT_FIELDS = /^(button|submit|reset|image|checkbox|radio|file)$/;
+
   function type({ text, ref, x, y, clear }) {
     const target = targetOf({ ref, x, y });
     const el = x !== undefined && !ref ? fieldOf(target) || target : target;
     if (el === document.body) throw new Error("No field is focused. Give a ref.");
     if (el.type === "password") throw new Error("Fox Bridge does not type into password fields.");
     if (el.matches(":disabled") || el.readOnly) throw new Error(`Not typed: ${describe(el)} cannot be changed by a user.`);
+    if (NOT_FIELDS.test(el.type)) throw new Error("This element is not a text field: " + describe(el));
     el.focus();
     if (el.tagName === "INPUT" || el.tagName === "TEXTAREA") {
       // Use the native setter so frameworks like React notice the change.
@@ -458,6 +478,7 @@ if (!window.__foxBridge) {
       // The background script checked this host. The page may have changed since then.
       if (msg.host !== location.host) throw new Error("The page has changed. Try again.");
       newTab = null;
+      blockedSites = msg.blockedSites;
       const result = handlers[msg.method](msg.params || {});
       return Promise.resolve({ result, newTab });
     } catch (err) {

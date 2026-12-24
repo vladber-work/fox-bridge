@@ -40,6 +40,7 @@ flowchart LR
 | `extension/manifest.json` | Name, version and permissions |
 | `extension/background.js` | Keeps the connection to the server and runs tab commands |
 | `extension/content.js` | Runs inside a page: finds elements, clicks, types, scrolls |
+| `extension/blocked.js` | The rule for blocked sites, used by both scripts |
 | `extension/popup.html`, `extension/popup.js` | Toolbar popup: status, key, port, blocked sites, on/off switch |
 | `server/index.js` | MCP server, hub and relay logic |
 | `server/test-server.mjs` | Server tests with a fake extension |
@@ -160,7 +161,7 @@ Fox Bridge gives an AI access to a browser where you are signed in. Please read 
 * **Local only.** The server listens on `127.0.0.1`, so other computers cannot connect to it.
 * **Secret key.** Both sides of every connection must prove that they know a random 48 character key. The key itself is never sent. The server creates it on first run in a file that only your user can read. The key is never stored in this repository. If the key file is empty or damaged, the server refuses to start.
 * **Origin check.** Browsers add an Origin header to WebSocket requests. The server rejects regular web pages, even if they know the key.
-* **Blocked sites.** Add your bank or email in the popup and click Save. Claude cannot read, control, screenshot or open these sites and their subdomains, and the tab list hides their titles and addresses. The list is empty at first.
+* **Blocked sites.** Add your bank or email in the popup and click Save. Claude cannot read, control, screenshot or open these sites and their subdomains, the tab list hides their titles and addresses, and links and frames on other pages do not show their addresses. The list is empty at first.
 * **No typing into password fields.** The extension refuses to do it.
 * **Off switch.** Uncheck "Allow connection" in the popup and click Save to disconnect.
 
