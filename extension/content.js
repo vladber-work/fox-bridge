@@ -92,10 +92,38 @@ if (!window.__foxBridge) {
     }
     if (el.isContentEditable && clean(el.innerText)) parts.push(`text=${JSON.stringify(clean(el.innerText, 60))}`);
     if (el.tagName === "A") parts.push(`href=${clean(el.href, 100)}`);
+    if (el.tagName === "IFRAME" && frameAddress(el)) parts.push(`src=${shortAddress(el)}`);
     if (el.disabled) parts.push("disabled");
     const r = el.getBoundingClientRect();
     if (r.bottom < 0 || r.top > innerHeight) parts.push("(offscreen)");
     return parts.join(" ");
+  }
+
+  // ---------- Frames ----------
+  // A frame shows another page, and this script does not see inside it.
+  // But Claude can open the address of the frame in a tab of its own.
+
+  const frameAddress = (frame) => (/^https?:/.test(frame.src) ? frame.src : "");
+
+  // Addresses of ads can have thousands of characters. A cut one does not work, so say how to get it.
+  function shortAddress(frame) {
+    const address = frameAddress(frame);
+    return address.length > 300 ? `${address.slice(0, 80)}... (cut, click the frame by its ref to get all of it)` : address;
+  }
+
+  // Without tiny ones, which pages use to count visitors.
+  function bigFrames() {
+    return [...document.querySelectorAll("iframe")].filter((frame) => {
+      const r = frame.getBoundingClientRect();
+      return r.width >= 100 && r.height >= 50 && isVisible(frame);
+    });
+  }
+
+  function framesNote() {
+    const frames = bigFrames().filter(frameAddress).slice(0, 5);
+    if (!frames.length) return "";
+    const lines = frames.map((frame) => `${JSON.stringify(nameOf(frame))} ${shortAddress(frame)}`);
+    return ["Frames, not included here. To use one, open its address in a new tab:", ...lines].join("\n") + "\n";
   }
 
   // The element that Claude means: by ref, by coordinates, or the focused one.
@@ -103,7 +131,11 @@ if (!window.__foxBridge) {
     const byPoint = x !== undefined && y !== undefined;
     const el = ref ? byRef(ref) : byPoint ? document.elementFromPoint(x, y) : document.activeElement || document.body;
     if (!el) throw new Error(`Nothing at (${x}, ${y})`);
-    if (el.tagName === "IFRAME") throw new Error("This part is a separate page in a frame. Fox Bridge cannot act inside it.");
+    if (el.tagName === "IFRAME") {
+      const address = frameAddress(el);
+      throw new Error("This part is a separate page in a frame. Fox Bridge cannot act inside it."
+        + (address && ` Open its address in a new tab instead: ${address}`));
+    }
     return el;
   }
 
@@ -122,7 +154,9 @@ if (!window.__foxBridge) {
   }
 
   function readPage({ max_items = 300, offset = 0 }) {
-    const els = [...document.querySelectorAll(INTERACTIVE + ",h1,h2,h3")].filter(isVisible);
+    const frames = new Set(bigFrames());
+    const els = [...document.querySelectorAll(INTERACTIVE + ",h1,h2,h3,iframe")]
+      .filter((el) => (el.tagName === "IFRAME" ? frames.has(el) : isVisible(el)));
     const lines = [
       ...(offset ? [] : scrollAreas()).map((el) => `${refFor(el)} scroll area ${JSON.stringify(nameOf(el))}`),
       ...els.slice(offset, offset + max_items).map(describe),
@@ -143,7 +177,7 @@ if (!window.__foxBridge) {
       );
     }
     const text = found.slice(0, 20).map(describe).join("\n") || `Nothing matches "${query}"${wait ? ` after ${wait} s` : ""}.`;
-    return { found: found.length > 0, text: header() + text };
+    return { found: found.length > 0, text: header() + (found.length ? "" : framesNote()) + text };
   }
 
   function getPageText({ max_chars = 50000 }) {
@@ -154,7 +188,7 @@ if (!window.__foxBridge) {
     const post = articles.find((el, i) => sizes[i] > 0 && sizes[i] >= 0.8 * sizes.reduce((sum, size) => sum + size));
     const root = document.querySelector("main, [role=main]") || post || document.body;
     const body = (root.innerText || "").replace(/\n{3,}/g, "\n\n").trim();
-    return header() + "\n" + body.slice(0, max_chars);
+    return header() + framesNote() + "\n" + body.slice(0, max_chars);
   }
 
   function mouse(el, type, x, y) {

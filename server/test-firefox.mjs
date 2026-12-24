@@ -92,6 +92,11 @@ const PAGES = {
     <div id="banner" hidden style="position: fixed; inset: 0; background: white">Cookies</div>`,
   "/locked": `<title>Locked</title><input aria-label="Amount" value="0" disabled><textarea aria-label="Contract" readonly>text</textarea>
     <iframe src="/links" tabindex="0" title="Payment"></iframe>`,
+  "/embedded": `<title>Embedded</title><p>Fill in the form.</p>
+    <iframe src="/form" title="Signup form" width="600" height="300"></iframe>
+    <iframe src="/second?counter" width="1" height="1"></iframe>
+    <iframe src="/second?${"ad".repeat(300)}" title="Ad" width="300" height="100"></iframe>
+    <iframe title="No address" srcdoc="<p>Hello</p>" width="300" height="100"></iframe>`,
   "/blog": `<title>Blog</title><nav>Menu</nav><article>${"Long post. ".repeat(100)}</article>
     <article>Related one</article><article>Related two</article>`,
   "/paid": "<title>Paid</title><h1>Paid</h1>",
@@ -434,6 +439,30 @@ test("a key at an empty place of a form does not send the form", async () => {
   await open("/empty-place");
   assert.match(await callText(chat, "act", { action: "key", key: "Enter", x: 200, y: 250 }), /cannot take keys/);
   assert.equal(await title(), "Empty place");
+});
+
+test("shows the address of a frame, and the address works in its own tab", async () => {
+  await open("/embedded");
+  const list = await use("read", { mode: "elements" });
+  const [, frame, address] = list.match(/(ref_\d+) iframe "Signup form" src=(http:\S+\/form)$/m);
+  assert.match(list, /iframe "No address"/);
+  assert.doesNotMatch(list, /counter/);
+
+  const text = await use("read", { mode: "text" });
+  assert.ok(text.includes(`"Signup form" ${address}\n`), text);
+  assert.match(text, /\n"Ad" \S{80}\.\.\. \(cut, .*\)\n\nFill in the form\.$/);
+  const ad = await callText(chat, "act", { action: "click", ref: list.match(/(ref_\d+) iframe "Ad"/)[1] });
+  assert.ok(ad.endsWith("ad".repeat(300)), ad);
+  assert.doesNotMatch(text, /counter|No address/);
+  assert.ok((await use("read", { mode: "find", query: "City" })).includes(address));
+  assert.ok((await callText(chat, "act", { action: "click", ref: frame })).endsWith(`in a new tab instead: ${address}`));
+
+  const tabId = Number.parseInt(await use("tabs", { action: "new", url: address }));
+  assert.match(await use("read", { mode: "find", query: "City", tabId }), /ref_\d+ textbox/);
+  await use("tabs", { action: "close", tabId });
+
+  await open("/form");
+  assert.doesNotMatch(await use("read", { mode: "text" }), /Frames/);
 });
 
 test("does not say that it clicked inside a frame", async () => {
