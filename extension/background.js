@@ -180,8 +180,10 @@ function waitForLoad(tabId, afterLoading = false) {
     const done = () => {
       clearTimeout(timer);
       browser.tabs.onUpdated.removeListener(listener);
+      browser.tabs.onRemoved.removeListener(onRemoved);
       resolve();
     };
+    const onRemoved = (id) => { if (id === tabId) done(); };
     const listener = (id, info) => {
       if (id !== tabId) return;
       if (info.status === "loading") sawLoading = true;
@@ -189,6 +191,7 @@ function waitForLoad(tabId, afterLoading = false) {
     };
     const timer = setTimeout(done, LOAD_TIMEOUT_MS);
     browser.tabs.onUpdated.addListener(listener);
+    browser.tabs.onRemoved.addListener(onRemoved);
   });
 }
 
@@ -233,20 +236,28 @@ const ACTIONS = new Set(["click", "type", "press_key"]);
 const SETTLE_MS = 400;
 const FIND_AGAIN_MS = 250;
 
-async function settle(tabId) {
+// Waits for all tabs at the same time. One after another could take longer
+// than the server waits for an answer.
+async function settle(tabIds) {
   await new Promise((r) => setTimeout(r, SETTLE_MS));
-  const tab = await browser.tabs.get(tabId).catch(() => null); // the action may have closed the tab
-  if (tab && tab.status === "loading") await waitForLoad(tabId);
+  await Promise.all(tabIds.map(async (id) => {
+    const tab = await browser.tabs.get(id).catch(() => null); // the action may have closed the tab
+    if (tab && tab.status === "loading") await waitForLoad(id);
+  }));
 }
 
 // Does an action and adds to its answer where it led, so Claude does not have to look:
 // another address, a new tab, or a closed tab.
 async function withOutcome(before, action) {
-  const opened = [];
-  const onCreated = (tab) => { if (tab.openerTabId === before.id) opened.push(tab.id); };
+  const tabIds = [before.id]; // and the tabs that it opens
+  const onCreated = (tab) => { if (tab.openerTabId === before.id) tabIds.push(tab.id); };
   // Firefox shows the new tab. If Claude works in the background, go back to the user's tab.
+  // Only once: after that it is the user who opens the new tab.
+  const seen = new Set([before.id]);
   const onActivated = ({ tabId, previousTabId }) => {
-    if (!opened.includes(tabId) || !previousTabId || previousTabId === before.id) return;
+    if (!tabIds.includes(tabId) || seen.has(tabId)) return;
+    seen.add(tabId);
+    if (!previousTabId || previousTabId === before.id) return;
     browser.tabs.update(previousTabId, { active: true }).catch(() => {}); // the user may have closed it
   };
   browser.tabs.onCreated.addListener(onCreated);
@@ -254,7 +265,7 @@ async function withOutcome(before, action) {
   let answer;
   try {
     answer = await action();
-    await settle(before.id);
+    await settle(tabIds);
   } finally {
     browser.tabs.onCreated.removeListener(onCreated);
     browser.tabs.onActivated.removeListener(onActivated);
@@ -264,12 +275,8 @@ async function withOutcome(before, action) {
   const after = await browser.tabs.get(before.id).catch(() => null);
   if (!after) lines.push("The tab is closed.");
   else if (after.url !== before.url) lines.push(`The tab is now at: ${place(after)}`);
-  for (const id of opened) {
-    let tab = await browser.tabs.get(id).catch(() => null);
-    if (tab?.status === "loading") {
-      await waitForLoad(id);
-      tab = await browser.tabs.get(id).catch(() => null);
-    }
+  for (const id of tabIds.slice(1)) {
+    const tab = await browser.tabs.get(id).catch(() => null);
     if (tab) lines.push(`Opened a new tab: ${id} | ${place(tab)}`);
   }
   return lines.join("\n");

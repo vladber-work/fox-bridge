@@ -104,6 +104,7 @@ if (!window.__foxBridge) {
     if (x === undefined || y === undefined) return document.activeElement;
     const el = document.elementFromPoint(x, y);
     if (!el) throw new Error(`Nothing at (${x}, ${y})`);
+    if (el.tagName === "IFRAME") throw new Error("This part is a separate page in a frame. Fox Bridge cannot act inside it.");
     return el;
   }
 
@@ -248,9 +249,14 @@ if (!window.__foxBridge) {
   function pressKey({ key, ref, x, y }) {
     if (ref || (x !== undefined && y !== undefined)) {
       const wanted = controlOf(targetOf({ ref, x, y }));
+      const before = document.activeElement;
       wanted.focus();
-      // Without this check the key would go to another element, maybe in another form.
-      if (!wanted.contains(document.activeElement)) throw new Error(`Not pressed: ${describe(wanted)} cannot take keys.`);
+      // The element must take the focus, or give it to a field inside it. Otherwise
+      // the key would go to the field that had the focus before, maybe in another form.
+      const now = document.activeElement;
+      if (now !== wanted && (now === before || !wanted.contains(now))) {
+        throw new Error(`Not pressed: ${describe(wanted)} cannot take keys.`);
+      }
     }
     const el = document.activeElement || document.body;
     const base = key.replace(/^Shift\+/, "");
@@ -330,7 +336,6 @@ if (!window.__foxBridge) {
     let box;
     if (ref || (x !== undefined && y !== undefined)) {
       box = targetOf({ ref, x, y });
-      if (box.tagName === "IFRAME") throw new Error("This part is a separate page in a frame. Fox Bridge cannot scroll inside it.");
       while (box && !isScrollBox(box, axis)) box = box.parentElement;
       box ||= PAGE;
     } else {

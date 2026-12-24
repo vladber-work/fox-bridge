@@ -58,6 +58,12 @@ const PAGES = {
   "/two-forms": `<title>Two forms</title><style>body { margin: 0 }</style>
     <form action="/sent"><input name="search" aria-label="Search" style="display: block; width: 200px; height: 40px; box-sizing: border-box"></form>
     <form action="/paid"><input name="card" aria-label="Card" autofocus></form><h2>Plain</h2>`,
+  "/empty-place": `<title>Empty place</title><style>body { margin: 0 }</style>
+    <form action="/paid" style="height: 300px"><input name="card" autofocus></form>`,
+  "/frame-links": `<title>Frame links</title><style>body { margin: 0 }</style><iframe src="/links" width="300" height="200"></iframe>`,
+  // The next page and the new tab never finish loading.
+  "/slow-tabs": `<title>Slow tabs</title><button onclick="window.open('/hangs'); location.href = '/hangs'">Both</button>
+    <button onclick="window.open('/hangs?close')">Closes itself</button>`,
   "/paid": "<title>Paid</title><h1>Paid</h1>",
   "/covered": `<title>Covered</title><style>body { margin: 0 }</style>
     <button onclick="document.title = 'bought'">Buy</button>
@@ -82,6 +88,10 @@ const PAGES = {
 function startSite() {
   site = http.createServer((req, res) => {
     const [name, query] = req.url.split("?");
+    if (name === "/hangs") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      return res.write(`<!doctype html><title>Hangs</title>${query ? "<script>setTimeout(close, 1500)</script>" : ""}<p>Part`);
+    }
     if (name === "/redirect") return res.writeHead(302, { location: decodeURIComponent(query) }).end();
     const page = name === "/leads-to" ? `<title>Leads to</title><button onclick="location.href = decodeURIComponent(location.search.slice(1))">Go</button>` : PAGES[name];
     res.writeHead(page ? 200 : 404, { "content-type": "text/html; charset=utf-8" });
@@ -381,6 +391,40 @@ test("sends keys and text to the chosen element, not to the focused one", async 
   const heading = (await use("read", { mode: "elements" })).match(/(ref_\d+) heading/)[1];
   assert.match(await callText(chat, "act", { action: "key", key: "Enter", ref: heading }), /cannot take keys/);
   assert.equal(await title(), "Two forms");
+});
+
+test("a key at an empty place of a form does not send the form", async () => {
+  await open("/empty-place");
+  assert.match(await callText(chat, "act", { action: "key", key: "Enter", x: 200, y: 250 }), /cannot take keys/);
+  assert.equal(await title(), "Empty place");
+});
+
+test("does not say that it clicked inside a frame", async () => {
+  await open("/frame-links");
+  assert.match(await callText(chat, "act", { action: "click", x: 40, y: 20 }), /^Error: .*frame/);
+});
+
+test("answers in time when the next page and a new tab hang", { timeout: 45000 }, async () => {
+  await open("/");
+  const tabId = Number.parseInt(await use("tabs", { action: "new", url: `http://${host}/slow-tabs` }));
+  const refIn = async (query) => (await use("read", { mode: "find", query, tabId })).match(/ref_\d+/)[0];
+
+  const started = Date.now();
+  await use("act", { action: "click", ref: await refIn("Closes itself"), tabId });
+  assert.ok(Date.now() - started < 10000, "still waits for a closed tab");
+
+  const click = use("act", { action: "click", ref: await refIn("Both"), tabId });
+  await sleep(1500);
+  // The user stays on their tab, but may look at the new one while it loads.
+  const list = await use("tabs", { action: "list" });
+  assert.match(list, /\* \| Start/);
+  const newTab = Math.max(...list.split("\n").map((line) => Number.parseInt(line)));
+  await use("tabs", { action: "activate", tabId: newTab });
+  await sleep(500);
+  assert.match(await use("tabs", { action: "list" }), new RegExp(`^${newTab} \\*`, "m"));
+  assert.match(await click, new RegExp(`now at: Hangs[^]*Opened a new tab: ${newTab} `));
+  await use("tabs", { action: "close", tabId: newTab });
+  await use("tabs", { action: "close", tabId });
 });
 
 test("does not click through something that covers the element", async () => {
