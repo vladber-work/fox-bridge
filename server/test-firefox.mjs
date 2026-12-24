@@ -122,8 +122,9 @@ function copyExtension(token, port) {
       setTimeout(() => browser.tabs.discard(id), 300);
     });`);
   // Acts like a user in the real popup: types the text after # into the list and clicks Save.
+  // Without # it does nothing: Save reconnects the extension and would disturb other tests.
   fs.appendFileSync(path.join(dir, "popup.html"), '<script src="test-popup.js"></script>');
-  fs.writeFileSync(path.join(dir, "test-popup.js"), `setTimeout(() => {
+  fs.writeFileSync(path.join(dir, "test-popup.js"), `if (location.href.includes("#")) setTimeout(() => {
     $("blocked").value = decodeURIComponent(location.hash.slice(1));
     $("save").click();
     setTimeout(async () => {
@@ -591,6 +592,7 @@ test("Claude cannot change the settings through the popup page", async () => {
   for (const [name, args] of [["read", { mode: "elements" }], ["act", { action: "click", x: 5, y: 5 }]]) {
     assert.match(await callText(chat, name, { ...args, tabId }), /does not allow extensions on this page/);
   }
+  await use("tabs", { action: "close", tabId });
 });
 
 // Keep this test last: it stops the server.
