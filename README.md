@@ -186,7 +186,7 @@ Page text, tab titles, URLs and screenshots that Claude asks for are sent to Cla
 * Extensions cannot run on Firefox's own pages (`about:...`) or on addons.mozilla.org.
 * A screenshot shows only the visible part of a page.
 * Firefox slows down some work in background tabs, so a few sites may load or animate slowly there.
-* Content inside iframes and Shadow DOM (used by some web components) is not read, and Claude cannot click or type there.
+* Content inside iframes and Shadow DOM (used by some web components) is not read, and Claude cannot click or type there. Claude sees the address of an iframe and can open it in its own tab. This works for many embedded forms, but some, like payment fields, work only inside their page.
 * Some sites replace a field when it gets focus (Wikipedia search, for example). Find the element again after the first click.
 * The server must run on the same computer as Firefox. Claude on the web cannot use it.
 

@@ -320,7 +320,7 @@ const INSTRUCTIONS = [
   "To save context, find a tab with tabs list and a query instead of listing all windows, and read page text in parts.",
 ].join(" ");
 
-const mcp = new McpServer({ name: "fox-bridge", version: "0.6.0" }, { instructions: INSTRUCTIONS });
+const mcp = new McpServer({ name: "fox-bridge", version: "0.6.1" }, { instructions: INSTRUCTIONS });
 
 const text = (value) => ({ content: [{ type: "text", text: String(value) }] });
 const fail = (err) => ({ content: [{ type: "text", text: `Error: ${err.message}` }], isError: true });
@@ -375,7 +375,7 @@ mcp.registerTool("navigate", {
 }, run(async (args) => text(tabLine(await call("navigate", args)))));
 
 mcp.registerTool("read", {
-  description: "Read a page. text: visible text. elements: scroll areas, links, buttons, fields with refs. find: elements matching query, at once or within wait seconds.",
+  description: "Read a page. text: visible text. elements: scroll areas, links, buttons, fields and frames with refs. find: elements matching query, at once or within wait seconds.",
   inputSchema: {
     mode: z.enum(["text", "elements", "find"]),
     query: z.string().optional().describe("For find."),
