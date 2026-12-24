@@ -18,7 +18,7 @@ const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "fox-bridge-firefox-"));
 // Firefox gives every extension a random address. A fixed one lets the tests open the popup.
 const TEST_ID = "fox-bridge-test@example.com";
 const TEST_UUID = "11111111-2222-4333-8444-555555555555";
-let chat, firefox, site, host, token, port;
+let chat, firefox, bidi, site, host, token, port;
 
 // ---------- Test pages ----------
 
@@ -96,7 +96,24 @@ const PAGES = {
     <iframe src="/form" title="Signup form" width="600" height="300"></iframe>
     <iframe src="/second?counter" width="1" height="1"></iframe>
     <iframe src="/second?${"ad".repeat(300)}" title="Ad" width="300" height="100"></iframe>
-    <iframe title="No address" srcdoc="<p>Hello</p>" width="300" height="100"></iframe>`,
+    <iframe title="No address" srcdoc="<p>Hello</p>" width="300" height="100"></iframe>
+    <iframe title="Empty" src="" width="300" height="100"></iframe>
+    <iframe title="Own text" src="/second" srcdoc="<p>Hello</p>" width="300" height="100"></iframe>`,
+  // A frame and a link to the address after ?.
+  "/shows": `<title>Shows</title><iframe title="Mail" width="300" height="100"></iframe><a>Open mail</a>
+    <script>document.querySelector("iframe").src = document.querySelector("a").href = decodeURIComponent(location.search.slice(1));</script>`,
+  // The page behind an open dialog, and a closed menu that is only transparent.
+  "/layers": `<title>Layers</title><style>html, body { margin: 0; height: 100%; position: relative; overflow: hidden }</style>
+    <button onclick="document.title = 'bought'">Buy now</button>
+    <div style="opacity: 0; pointer-events: none"><button onclick="document.title = 'signed out'">Sign out</button>
+      <label><input type="checkbox" aria-label="Delete all" onchange="document.title = 'deleted'">Delete all</label></div>
+    <div id="dark" hidden style="position: absolute; inset: 0"><div role="dialog" style="margin: 100px">Sure?</div></div>
+    <button onclick="dark.hidden = false">Show dialog</button>`,
+  "/tiny": `<title>Tiny page</title><button onclick="document.title = 'skipped'" style="width: 1px; height: 1px; padding: 0; border: 0">Skip</button>
+    <button onclick="banner.hidden = false">Show banner</button>
+    <div id="banner" hidden style="position: fixed; inset: 0; background: white">Cookies</div>`,
+  "/inputs": `<title>Inputs</title><input type="submit" value="Pay"><input type="checkbox" aria-label="Agree"><input type="file" aria-label="Upload">
+    <input type="range" aria-label="Volume" max="10"><input type="date" aria-label="Day">`,
   "/blog": `<title>Blog</title><nav>Menu</nav><article>${"Long post. ".repeat(100)}</article>
     <article>Related one</article><article>Related two</article>`,
   "/paid": "<title>Paid</title><h1>Paid</h1>",
@@ -205,7 +222,7 @@ async function startFirefox(extensionDir) {
   const socket = new WebSocket(`${address}/session`);
   await new Promise((resolve, reject) => socket.on("open", resolve).on("error", reject));
   let nextId = 1;
-  const bidi = (method, params) => new Promise((resolve, reject) => {
+  bidi = (method, params) => new Promise((resolve, reject) => {
     const id = nextId++;
     const onMessage = (raw) => {
       const reply = JSON.parse(raw);
@@ -449,11 +466,13 @@ test("shows the address of a frame, and the address works in its own tab", async
   assert.doesNotMatch(list, /counter/);
 
   const text = await use("read", { mode: "text" });
-  assert.ok(text.includes(`"Signup form" ${address}\n`), text);
-  assert.match(text, /\n"Ad" \S{80}\.\.\. \(cut, .*\)\n\nFill in the form\.$/);
-  const ad = await callText(chat, "act", { action: "click", ref: list.match(/(ref_\d+) iframe "Ad"/)[1] });
+  assert.ok(text.includes(`${frame} "Signup form" ${address}\n`), text);
+  const adRef = text.match(/\n(ref_\d+) "Ad" \S{80}\.\.\. \(cut, .*\)\n\nFill in the form\.$/)?.[1];
+  assert.equal(await refOf("Ad"), adRef);
+  const ad = await callText(chat, "act", { action: "click", ref: adRef });
   assert.ok(ad.endsWith("ad".repeat(300)), ad);
-  assert.doesNotMatch(text, /counter|No address/);
+  assert.doesNotMatch(text, /counter|No address|Empty|Own text/);
+  assert.match(list, /iframe "Empty"\n\S+ iframe "Own text"$/); // no wrong addresses
   assert.ok((await use("read", { mode: "find", query: "City" })).includes(address));
   assert.ok((await callText(chat, "act", { action: "click", ref: frame })).endsWith(`in a new tab instead: ${address}`));
 
@@ -562,6 +581,20 @@ test("opens links to a new tab although Firefox blocks popups", async () => {
   for (const line of tabs) await use("tabs", { action: "close", tabId: Number.parseInt(line) });
 });
 
+test("a link to a new tab stays in the container of its page", async () => {
+  const { userContext } = await bidi("browser.createUserContext", {});
+  const { context } = await bidi("browsingContext.create", { type: "tab", userContext, background: true });
+  await bidi("browsingContext.navigate", { context, url: `http://${host}/links?container`, wait: "complete" });
+  const tabId = Number.parseInt(await use("tabs", { action: "list", query: "?container" }));
+  const found = await use("read", { mode: "find", query: "Other tab", tabId });
+  const answer = await use("act", { action: "click", ref: found.match(/ref_\d+/)[0], tabId });
+  const opened = [...answer.matchAll(/Opened a new tab: (\d+)/g)].map((match) => Number(match[1]));
+  assert.equal(opened.length, 1, answer);
+  const { contexts } = await bidi("browsingContext.getTree", {});
+  assert.equal(contexts.find((c) => c.url.endsWith("/second"))?.userContext, userContext);
+  for (const id of [...opened, tabId]) await use("tabs", { action: "close", tabId: id });
+});
+
 test("the user stays on their tab when a page may open popups", async () => {
   await open("/");
   const url = `http://${host.replace("localhost", "popups.localhost")}/new-tabs`;
@@ -608,6 +641,34 @@ test("does not click what a user cannot reach", async () => {
   await click(await refOf("Show banner"));
   assert.match(await click(tiny), /^Error: Not clicked: .* covered/);
   assert.match(await click(card), /^Error: Not clicked: .* covered/);
+});
+
+test("does not click behind a dialog, in a closed menu or under a banner", async () => {
+  const click = async (ref) => callText(chat, "act", { action: "click", ref });
+  await open("/layers");
+  const [buy, signOut, deleteAll] = [await refOf("Buy now"), await refOf("Sign out"), await refOf("Delete all")];
+  assert.match(await click(signOut), /^Error: Not clicked: .* hidden/);
+  assert.match(await click(deleteAll), /^Error: Not clicked: .* hidden/);
+  await click(await refOf("Show dialog"));
+  assert.match(await click(buy), /^Error: Not clicked: .* covered/);
+  assert.equal(await title(), "Layers");
+
+  await open("/tiny");
+  const skip = await refOf("Skip");
+  await click(await refOf("Show banner"));
+  assert.match(await click(skip), /^Error: Not clicked: .* covered/);
+  assert.equal(await title(), "Tiny page");
+  await open("/tiny");
+  await click(await refOf("Skip"));
+  assert.equal(await title(), "skipped");
+});
+
+test("types only into inputs that are fields", async () => {
+  await open("/inputs");
+  const typeInto = async (name, text) => callText(chat, "act", { action: "type", ref: await refOf(name), text, clear: true });
+  for (const name of ["Pay", "Agree", "Upload"]) assert.match(await typeInto(name, "x"), /^Error: .* not a text field/);
+  assert.match(await typeInto("Volume", "7"), /value="7"/);
+  assert.match(await typeInto("Day", "2027-01-20"), /value="2027-01-20"/);
 });
 
 test("does not change locked fields or act on a frame by its ref", async () => {
@@ -749,6 +810,23 @@ test("blocks the sites from the popup, with their subdomains", async () => {
   assert.match(await use("act", { action: "click", ref: link, tabId }), /not opened: the user blocked this site/);
   const answer = await use("act", { action: "click", x: 20, y: 20, tabId });
   assert.match(answer, /The tab is now at: \(blocked site\) \| $/);
+
+  // A page on another site that shows the blocked site in a frame or links to it.
+  const shows = `http://${host}/shows?${encodeURIComponent(secret("private.localhost") + "?token=1")}`;
+  const showsTab = Number.parseInt(await use("tabs", { action: "new", url: shows }));
+  const seen = await use("read", { mode: "elements", tabId: showsTab });
+  assert.match(seen, /iframe "Mail" src=\(blocked site\)\n\S+ link "Open mail" href=\(blocked site\)$/);
+  assert.match(await use("read", { mode: "text", tabId: showsTab }), /"Mail" \(blocked site\)\n/);
+  const frame = await callText(chat, "act", { action: "click", ref: seen.match(/(ref_\d+) iframe/)[1], tabId: showsTab });
+  assert.match(frame, /blocked its site/);
+  assert.doesNotMatch(frame, /token|new tab/);
+
+  // Where popups are allowed, Firefox opens the link itself. Then the answer must not say that it did not.
+  const popupsTab = Number.parseInt(await use("tabs", { action: "new", url: leads.replace("localhost", "popups.localhost") }));
+  const popup = await use("read", { mode: "find", query: "Tab", tabId: popupsTab });
+  const popupAnswer = await use("act", { action: "click", ref: popup.match(/ref_\d+/)[0], tabId: popupsTab });
+  assert.match(popupAnswer, /\nOpened a new tab: \d+ \| \(blocked site\) \| $/);
+  assert.doesNotMatch(popupAnswer, /not opened/);
 
   // Other sites still work, also if the name only looks similar.
   await use("tabs", { action: "new", url: secret("notprivate.localhost") });
