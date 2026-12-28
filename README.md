@@ -185,6 +185,7 @@ Page text, tab titles, URLs and screenshots that Claude asks for are sent to Cla
 * Clicks and key presses are synthetic. Some sites, especially ones with bot protection, may ignore them.
 * Firefox blocks windows that a page opens with a script after such a click, like many "Sign in with" windows, and Claude does not notice it. Click there yourself, or allow popups for the site. Links to a new tab work: the extension opens them in the background.
 * Extensions cannot run on Firefox's own pages (`about:...`) or on addons.mozilla.org.
+* Text in a PDF is not read, and Claude cannot scroll it. Claude can open a page of the PDF by its number and take a screenshot. A PDF from your disk (`file://`) cannot be opened this way, so attach it to the chat.
 * A screenshot shows only the visible part of a page.
 * Firefox slows down some work in background tabs, so a few sites may load or animate slowly there.
 * Content inside iframes and Shadow DOM (used by some web components) is not read, and Claude cannot click or type there. Claude sees the address of an iframe and can open it in its own tab. This works for many embedded forms, but some, like payment fields, work only inside their page.

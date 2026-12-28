@@ -137,6 +137,20 @@ const PAGES = {
   "/post": "<title>Post</title><nav>Menu</nav><article>Only post<article>A comment</article></article>",
 };
 
+// A PDF with two pages: the first is empty, the second is full of lines.
+function makePdf() {
+  const lines = Array.from({ length: 200 }, (_, i) => `${i * 3} 0 m ${600 - i * 2} 792 l S`).join("\n");
+  const objects = ["<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Count 2/Kids[3 0 R 4 0 R]>>",
+    "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]>>", "<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Contents 5 0 R>>",
+    `<</Length ${lines.length}>>stream\n${lines}\nendstream`];
+  let pdf = "%PDF-1.4\n", table = "0000000000 65535 f \n";
+  objects.forEach((object, i) => {
+    table += `${String(pdf.length).padStart(10, "0")} 00000 n \n`;
+    pdf += `${i + 1} 0 obj${object}endobj\n`;
+  });
+  return `${pdf}xref\n0 6\n${table}trailer<</Size 6/Root 1 0 R>>\nstartxref\n${pdf.length}\n%%EOF`;
+}
+
 function startSite() {
   site = http.createServer((req, res) => {
     const [name, query] = req.url.split("?");
@@ -144,6 +158,7 @@ function startSite() {
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       return res.write(`<!doctype html><title>Hangs</title>${query ? "<script>setTimeout(close, 1500)</script>" : ""}<p>Part`);
     }
+    if (name === "/pdf") return res.writeHead(200, { "content-type": "application/pdf" }).end(makePdf());
     if (name === "/redirect") return res.writeHead(302, { location: decodeURIComponent(query) }).end();
     const page = name === "/leads-to" ? `<title>Leads to</title><button onclick="location.href = decodeURIComponent(location.search.slice(1))">Go</button>
       <a id="link" target="_blank">Tab</a><script>link.href = decodeURIComponent(location.search.slice(1))</script>` : PAGES[name];
@@ -326,6 +341,20 @@ test("takes a PNG screenshot", async () => {
   const { content } = await callTool(chat, "screenshot");
   assert.equal(content[0].mimeType, "image/png");
   assert.equal(Buffer.from(content[0].data, "base64").subarray(1, 4).toString(), "PNG");
+});
+
+test("shows the page of a PDF that the address asks for", { timeout: 20000 }, async () => {
+  const show = (page) => open(`/pdf#page=${page}&zoom=page-fit`);
+  // The picture of a page full of lines is much bigger than the picture of an empty one.
+  const size = async () => (await callTool(chat, "screenshot")).content[0].data.length;
+  await show(1);
+  await sleep(1500); // the PDF viewer needs a moment to start
+  const empty = await size();
+  await show(2);
+  while (await size() < empty * 2) await sleep(100);
+  await show(1);
+  while (await size() > empty * 1.5) await sleep(100);
+  assert.match(await callText(chat, "read", { mode: "text" }), /does not allow extensions on this page/);
 });
 
 test("works in a background tab without switching to it", async () => {
