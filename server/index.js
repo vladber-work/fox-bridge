@@ -320,7 +320,7 @@ const INSTRUCTIONS = [
   "To save context, find a tab with tabs list and a query instead of listing all windows, and read page text in parts.",
 ].join(" ");
 
-const mcp = new McpServer({ name: "fox-bridge", version: "0.6.1" }, { instructions: INSTRUCTIONS });
+const mcp = new McpServer({ name: "fox-bridge", version: "0.6.2" }, { instructions: INSTRUCTIONS });
 
 const text = (value) => ({ content: [{ type: "text", text: String(value) }] });
 const fail = (err) => ({ content: [{ type: "text", text: `Error: ${err.message}` }], isError: true });
@@ -370,7 +370,7 @@ mcp.registerTool("tabs", {
 }));
 
 mcp.registerTool("navigate", {
-  description: 'Open a URL in a tab and wait for it. "back"/"forward" move in history.',
+  description: 'Open a URL in a tab and wait for it. "back"/"forward" move in history. read and act do not work in a PDF: open its address with #page=2&zoom=page-fit at the end and take a screenshot. If the page is blank, it is still loading: take another.',
   inputSchema: { url: z.string(), tabId },
 }, run(async (args) => text(tabLine(await call("navigate", args)))));
 
