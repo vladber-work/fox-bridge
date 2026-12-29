@@ -148,8 +148,24 @@ connect();
 
 // ---------- Blocked sites ----------
 
+const BLOCKED_SITE = "The user blocked this site in Fox Bridge. Do not try to open or read it in another way. Use a new tab for other sites.";
+
 function checkAllowed(url) {
-  if (isBlocked(url, blockedSites)) throw new Error("The user blocked this site in Fox Bridge. Do not try to open or read it in another way. Use a new tab for other sites.");
+  if (isBlocked(url, blockedSites)) throw new Error(BLOCKED_SITE);
+}
+
+// The address of a tab does not always tell whose page it is. A site can open an empty window and fill it
+// itself, for example to print. Then the address is "about:blank", but the page has the origin of the site.
+// A new tab that waits for a site is "about:blank" too, and Firefox shows the real address as its title.
+async function isTabBlocked(tab) {
+  if (isBlocked(tab.url, blockedSites)) return true;
+  if (!blockedSites.length || !/^about:blank\b/i.test(tab.url)) return false;
+  if (tab.status === "loading" && [tab.title, `https://${tab.title}`].some((address) => isBlocked(address, blockedSites))) return true;
+  try {
+    // Firefox answers at once, or only after the site has sent something.
+    const [origin] = await orTimeout(browser.tabs.executeScript(tab.id, { code: "self.origin", matchAboutBlank: true, runAt: "document_start" }), 1000);
+    return isBlocked(origin, blockedSites);
+  } catch { return false; } // an empty tab of Firefox itself, or still nothing in it
 }
 
 // ---------- Commands ----------
@@ -160,7 +176,7 @@ async function resolveTab(tabId) {
     ? [await browser.tabs.get(tabId)]
     : await browser.tabs.query({ active: true, lastFocusedWindow: true });
   if (!tab) throw new Error("No active tab");
-  checkAllowed(tab.url);
+  if (await isTabBlocked(tab)) throw new Error(BLOCKED_SITE);
   return tab;
 }
 
@@ -207,8 +223,8 @@ function normalizeUrl(url) {
 }
 
 // Titles and addresses can be private too ("Inbox (3)"), so hide them for blocked sites.
-function tabInfo(t) {
-  const blocked = isBlocked(t.url, blockedSites);
+async function tabInfo(t) {
+  const blocked = await isTabBlocked(t);
   return {
     id: t.id,
     title: blocked ? "(blocked site)" : t.title,
@@ -237,7 +253,7 @@ async function inPage(tabId, method, params) {
 
 // Commands that may change the page. After them, give the page a moment
 // and wait for a new page to load if the action started one.
-const ACTIONS = new Set(["click", "type", "press_key"]);
+const ACTIONS = new Set(["click", "type", "press_key", "upload"]);
 const SETTLE_MS = 400;
 const FIND_AGAIN_MS = 250;
 
@@ -287,16 +303,16 @@ async function withOutcome(before, action) {
     browser.tabs.onCreated.removeListener(onCreated);
     browser.tabs.onActivated.removeListener(onActivated);
   }
-  const place = (tab) => {
-    const { title, url } = tabInfo(tab);
+  const place = async (tab) => {
+    const { title, url } = await tabInfo(tab);
     return `${title} | ${url.length > 80 ? url.slice(0, 77) + "..." : url}`; // long addresses waste space
   };
   const after = await browser.tabs.get(before.id).catch(() => null);
   if (!after) lines.push("The tab is closed.");
-  else if (after.url !== before.url) lines.push(`The tab is now at: ${place(after)}`);
+  else if (after.url !== before.url) lines.push(`The tab is now at: ${await place(after)}`);
   for (const id of [...tabIds].slice(1)) {
     const tab = await browser.tabs.get(id).catch(() => null);
-    if (tab) lines.push(`Opened a new tab: ${id} | ${place(tab)}`);
+    if (tab) lines.push(`Opened a new tab: ${id} | ${await place(tab)}`);
   }
   return lines.join("\n");
 }
@@ -333,7 +349,7 @@ async function find({ tabId, query, wait = 0 }) {
 async function runCommand(method, p) {
   switch (method) {
     case "tabs_list": {
-      let tabs = (await browser.tabs.query(p.current_window ? { lastFocusedWindow: true } : {})).map(tabInfo);
+      let tabs = await Promise.all((await browser.tabs.query(p.current_window ? { lastFocusedWindow: true } : {})).map(tabInfo));
       if (p.query) {
         const q = p.query.toLowerCase();
         tabs = tabs.filter((t) => `${t.title} ${t.url}`.toLowerCase().includes(q));
@@ -378,6 +394,7 @@ async function runCommand(method, p) {
     case "click":
     case "type":
     case "press_key":
+    case "upload":
     case "scroll":
       return inPage(p.tabId, method, p);
     case "find":

@@ -14,6 +14,7 @@ import path from "node:path";
 import { callText, callTool, closeChats, freePort, makeProof, newNonce, serverFile, startChat, waitForStatus } from "./test-helpers.mjs";
 
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "fox-bridge-test-"));
+const uploads = path.join(tempDir, "uploads");
 let port, token, chatA, chatB;
 
 // Connects and goes through the handshake. Returns the outcome and the open socket.
@@ -52,7 +53,7 @@ async function connectExtension() {
 
 before(async () => {
   port = await freePort();
-  const env = { FOX_BRIDGE_PORT: port, FOX_BRIDGE_HOME: path.join(tempDir, "home") };
+  const env = { FOX_BRIDGE_PORT: port, FOX_BRIDGE_HOME: path.join(tempDir, "home"), FOX_BRIDGE_UPLOADS: uploads };
   chatA = await startChat(env);
   await waitForStatus(chatA, /^Waiting/);
   chatB = await startChat(env);
@@ -73,9 +74,9 @@ test("the key is long, random and readable only by its owner", () => {
   }
 });
 
-test("offers six tools and reports the package version", async () => {
+test("offers seven tools and reports the package version", async () => {
   const { tools } = await chatA.listTools();
-  assert.deepEqual(tools.map((t) => t.name).sort(), ["act", "navigate", "read", "screenshot", "status", "tabs"]);
+  assert.deepEqual(tools.map((t) => t.name).sort(), ["act", "navigate", "read", "screenshot", "status", "tabs", "upload"]);
   // Only tools that never change anything may say so.
   const readOnly = tools.filter((t) => t.annotations?.readOnlyHint).map((t) => t.name);
   assert.deepEqual(readOnly.sort(), ["read", "screenshot", "status"]);
@@ -262,4 +263,108 @@ test("rejects half of a place and a negative offset", async () => {
     assert.match(await callText(chatB, "act", args), /Give both x and y/);
   }
   assert.match(await callText(chatB, "read", { mode: "elements", offset: -5 }), /offset/);
+});
+
+const upload = (file, chat = chatB) => callTool(chat, "upload", { file, site: "example.com", ref: "ref_1", tabId: 7 });
+
+test("uploads a file from the folder of the user", async () => {
+  await connectExtension();
+  // The first call makes the folder, and only its owner can open it.
+  assert.match((await upload("resume.pdf")).content[0].text, /^Error: No file "resume.pdf" in .*The folder is empty/);
+  if (process.platform !== "win32") assert.equal(fs.statSync(uploads).mode & 0o777, 0o700);
+
+  const bytes = Buffer.from([0, 255, 13, 10, 128]);
+  fs.writeFileSync(path.join(uploads, "resume.pdf"), bytes);
+  const { method, params } = JSON.parse((await upload("resume.pdf")).content[0].text);
+  assert.equal(method, "upload");
+  assert.deepEqual(params, { site: "example.com", ref: "ref_1", tabId: 7, name: "resume.pdf", type: "application/pdf", base64: bytes.toString("base64") });
+
+  // The name on the disk has e and an accent as two characters, Claude writes them as one.
+  fs.writeFileSync(path.join(uploads, "re\u0301sume\u0301.HEIC"), "photo");
+  const other = JSON.parse((await upload("r\u00e9sum\u00e9.HEIC")).content[0].text).params;
+  assert.deepEqual([other.name, other.type], ["r\u00e9sum\u00e9.HEIC", "image/heic"]);
+});
+
+test("a program must ask the user about every upload, and Claude must name the tab", async () => {
+  const tool = (await chatB.listTools()).tools.find((t) => t.name === "upload");
+  assert.equal(tool._meta["anthropic/requiresUserInteraction"], true);
+  assert.equal(tool.annotations.destructiveHint, true);
+  const args = { file: "resume.pdf", site: "example.com", ref: "ref_1", tabId: 7 };
+  for (const name of Object.keys(args)) {
+    const result = await callTool(chatB, "upload", { ...args, [name]: undefined });
+    assert.ok(result.isError);
+    assert.match(result.content[0].text, new RegExp(name));
+  }
+});
+
+test("a relay uploads a file of the biggest size", async () => {
+  const { ws } = await connect("moz-extension://test", token);
+  ws.on("message", (raw) => {
+    const { id, params } = JSON.parse(raw);
+    ws.send(JSON.stringify({ id, result: `Got ${Buffer.from(params.base64, "base64").length} bytes` }));
+  });
+  const relay = await startChat({ FOX_BRIDGE_PORT: port, FOX_BRIDGE_HOME: path.join(tempDir, "home"), FOX_BRIDGE_UPLOADS: uploads });
+  await waitForStatus(relay, /^Connected/);
+  fs.mkdirSync(uploads, { recursive: true });
+  fs.writeFileSync(path.join(uploads, "20.zip"), Buffer.alloc(20 * 1024 * 1024, 7));
+  assert.equal((await upload("20.zip", relay)).content[0].text, `Got ${20 * 1024 * 1024} bytes`);
+  await relay.close();
+});
+
+test("does not upload anything from outside of the folder", async () => {
+  await connectExtension();
+  const secret = path.join(tempDir, "secret.txt");
+  fs.writeFileSync(secret, "secret");
+  fs.mkdirSync(path.join(uploads, "folder"), { recursive: true });
+  fs.writeFileSync(path.join(uploads, "folder", "inside.txt"), "x");
+  fs.writeFileSync(path.join(uploads, ".hidden"), "x");
+  fs.symlinkSync(secret, path.join(uploads, "link.txt"));
+  fs.symlinkSync(tempDir, path.join(uploads, "linked"));
+  fs.writeFileSync(path.join(uploads, "big.zip"), "");
+  fs.truncateSync(path.join(uploads, "big.zip"), 20 * 1024 * 1024 + 1);
+  const names = ["../secret.txt", secret, "link.txt", "linked/secret.txt", "folder", "folder/inside.txt", "folder/../../secret.txt",
+    ".hidden", "..", ".", "", "big.zip/", "BIG.ZIP/../../secret.txt"];
+  for (const name of names) {
+    const { isError, content } = await upload(name);
+    assert.ok(isError, name);
+    assert.match(content[0].text, /^Error: No file /, name);
+    // The answer lists only files that may be uploaded.
+    assert.doesNotMatch(content[0].text.split("Files there:")[1], /hidden|link|folder/);
+  }
+  assert.match((await upload("big.zip")).content[0].text, /^Error: "big.zip" is bigger than 20 MB/);
+
+  // The first bytes of an alias from Finder.
+  fs.writeFileSync(path.join(uploads, "alias.pdf"), "book\0\0\0\0mark\0\0\0\0and the way to the file");
+  assert.match((await upload("alias.pdf")).content[0].text, /^Error: "alias.pdf" is an alias/);
+
+  for (let i = 0; i < 40; i++) fs.writeFileSync(path.join(uploads, `many-${i}.txt`), "x");
+  assert.match((await upload("none")).content[0].text, / and \d+ more\. Ask the user/);
+});
+
+test("the folder for uploads can start with ~ but not with a name", async () => {
+  const home = path.join(tempDir, "user");
+  fs.mkdirSync(home);
+  const env = { HOME: home, USERPROFILE: home, FOX_BRIDGE_HOME: path.join(home, "key"), FOX_BRIDGE_PORT: await freePort() };
+  const chat = await startChat({ ...env, FOX_BRIDGE_UPLOADS: "~/Files" });
+  assert.match((await upload("x", chat)).content[0].text, /The folder is empty/);
+  assert.ok(fs.existsSync(path.join(home, "Files")));
+  const other = await startChat({ ...env, FOX_BRIDGE_UPLOADS: "Files" });
+  assert.match((await upload("x", other)).content[0].text, /^Error: FOX_BRIDGE_UPLOADS must be a full path/);
+  assert.ok(!fs.existsSync("Files"));
+});
+
+test("says that a file may have been sent when the answer is lost", async () => {
+  const { ws } = await connect("moz-extension://test", token);
+  ws.on("message", () => ws.close());
+  fs.mkdirSync(uploads, { recursive: true });
+  fs.writeFileSync(path.join(uploads, "note.txt"), "x");
+  assert.match((await upload("note.txt")).content[0].text, /^Error: Firefox disconnected\. The site may already have the file/);
+});
+
+test("tells that an extension without uploads must be updated", async () => {
+  const { ws } = await connect("moz-extension://test", token);
+  ws.on("message", (raw) => ws.send(JSON.stringify({ id: JSON.parse(raw).id, error: "Unknown command: upload" })));
+  fs.mkdirSync(uploads, { recursive: true });
+  fs.writeFileSync(path.join(uploads, "note.txt"), "x");
+  assert.match((await upload("note.txt")).content[0].text, /^Error: .*too old to upload files. Install version 0.6.0/);
 });

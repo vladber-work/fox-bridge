@@ -28,7 +28,7 @@ npm start              # start the server by hand (Claude normally does this)
 ## Good to know
 
 * stdout belongs to MCP. Server logs must go to stderr.
-* Tests must set `FOX_BRIDGE_HOME` or `HOME` to a temporary folder, so they never touch the real key or Firefox settings.
+* Tests must set `FOX_BRIDGE_HOME` or `HOME` to a temporary folder, so they never touch the real key or Firefox settings. Tests of uploads must also set `FOX_BRIDGE_UPLOADS`.
 * Firefox tests must use a copy of the extension with another id. The real id would pick up the real key and connect to the owner's server.
 * Keep the version in `server/package.json` and `server/index.js` the same. A test checks it.
 * Do not change the extension id. Firefox would treat it as a different extension.
