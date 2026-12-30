@@ -243,18 +243,24 @@ async function inPage(tabId, method, params) {
   } catch (err) {
     throw new Error(`Firefox does not allow extensions on this page (${tab.url}). ${err.message}`);
   }
-  const send = async () => {
+  const send = async (method, params) => {
     const reply = await browser.tabs.sendMessage(tab.id, { foxBridge: true, method, params, host: new URL(tab.url).host, blockedSites });
     if (reply && reply.error) throw new Error(reply.error);
     return reply || {}; // no reply: the page is gone
   };
-  return ACTIONS.has(method) ? withOutcome(tab, send) : (await send()).result;
+  if (!ACTIONS.has(method)) return (await send(method, params)).result;
+  const outcome = await withOutcome(tab, () => send(method, params));
+  if (method !== "click" || outcome.includes("\n")) return outcome; // the click led somewhere
+  const { result } = await send("click_changed_nothing").catch(() => ({})); // the page may be another one now
+  return result ? `${outcome}\n${NOTHING_CHANGED}` : outcome;
 }
 
 // Commands that may change the page. After them, give the page a moment
 // and wait for a new page to load if the action started one.
 const ACTIONS = new Set(["click", "type", "press_key", "upload"]);
 const SETTLE_MS = 400;
+const NOTHING_CHANGED = "Nothing changed on the page. The tab is in the background, and a list may appear only in an open tab. "
+  + "If you expected a list, activate the tab, but ask the user first.";
 const FIND_AGAIN_MS = 250;
 
 async function finishLoading(tabId) {

@@ -263,10 +263,57 @@ if (!window.__foxBridge) {
     return header() + framesNote() + "\n" + body.slice(0, max_chars);
   }
 
-  function mouse(el, type, x, y) {
-    const Ctor = type.startsWith("pointer") ? PointerEvent : MouseEvent;
-    el.dispatchEvent(new Ctor(type, { bubbles: true, cancelable: true, view: window, clientX: x, clientY: y, button: 0 }));
+  // Sends the event that a real mouse makes in Firefox. Many menus check more than its type.
+  // Returns false if the page has cancelled it.
+  // Some libraries, like Base UI, open a list for a mouse only in the next frame, and a background tab gets
+  // almost no frames. For a press without a size, like the one of a screen reader, they open it at once.
+  function mouse(el, type, x, y, relatedTarget = null) {
+    const pointer = type.startsWith("pointer");
+    const down = type.endsWith("down");
+    const press = down || type.endsWith("up") || type === "click";
+    const bubbles = !/(enter|leave)$/.test(type);
+    const size = down && document.hidden ? 0 : 1;
+    const Ctor = pointer || type === "click" ? PointerEvent : MouseEvent;
+    return el.dispatchEvent(new Ctor(type, {
+      bubbles, cancelable: bubbles, composed: bubbles, view: window, clientX: x, clientY: y, relatedTarget,
+      button: pointer && !press ? -1 : 0, buttons: down ? 1 : 0, detail: press && !pointer ? 1 : 0,
+      pointerType: "mouse", isPrimary: true, pressure: pointer && down ? 0.5 : 0, width: size, height: size,
+    }));
   }
+
+  // The element and everything around it, from the inside out.
+  function pathOf(el) {
+    const path = [];
+    for (let part = el; part; part = part.parentElement) path.push(part);
+    return path;
+  }
+
+  // Moves the mouse to an element, or away from the page (null). Some menus open when the mouse comes
+  // and close when it leaves. The enter and leave events do not bubble, so every element gets its own.
+  let mouseOver = null;
+  function moveMouse(el, x, y) {
+    const from = mouseOver?.isConnected ? mouseOver : null;
+    mouseOver = el;
+    for (const kind of ["pointer", "mouse"]) {
+      if (from && from !== el) {
+        mouse(from, kind + "out", x, y, el);
+        for (const part of pathOf(from)) if (!part.contains(el)) mouse(part, kind + "leave", x, y, el);
+      }
+      if (el && from !== el) {
+        mouse(el, kind + "over", x, y, from);
+        for (const part of pathOf(el).reverse()) if (!part.contains(from)) mouse(part, kind + "enter", x, y, from);
+      }
+      if (el) mouse(el, kind + "move", x, y);
+    }
+  }
+
+  // A person needs time to move, press and release the mouse, and the page reacts meanwhile, for example draws a menu.
+  // Not setTimeout, because in a background tab it takes a second.
+  const letPageReact = () => new Promise((resolve) => {
+    const { port1, port2 } = new MessageChannel();
+    port1.onmessage = () => { port1.close(); resolve(); };
+    port2.postMessage(null);
+  });
 
   // A click on a label also reaches its checkbox, and the checkbox may lie over the label.
   const reaches = (top, el) => el.contains(top) || top.contains(el)
@@ -305,7 +352,7 @@ if (!window.__foxBridge) {
       for (const [across, down] of PLACES) {
         const x = r.left + r.width * across, y = r.top + r.height * down;
         const top = document.elementFromPoint(x, y);
-        if (top && (reaches(top, el) || !isOverlay(top, el))) return { x, y };
+        if (top && (reaches(top, el) || !isOverlay(top, el))) return { x, y, top };
         cover ??= top;
       }
     }
@@ -323,11 +370,12 @@ if (!window.__foxBridge) {
   let newTab = null;
 
   function clickNow(el, x, y) {
+    newTab = null; // another chat may have clicked in this tab meanwhile
     let event = null;
     const remember = (e) => { event = e; };
     window.addEventListener("click", remember, { capture: true, once: true });
-    if (el.click) el.click();
-    else mouse(el, "click", x, y); // SVG elements have no click()
+    if (x === undefined) el.click(); // with the keyboard
+    else mouse(el, "click", x, y);
     window.removeEventListener("click", remember, true);
     if (!event || event.defaultPrevented) return; // the page did something else
     const link = el.closest("a[href], area[href]");
@@ -337,23 +385,83 @@ if (!window.__foxBridge) {
     if (!known) newTab = link.href;
   }
 
-  function click({ ref, x, y }) {
+  // Would a user see this element, maybe after scrolling? Libraries keep a list that is not ready yet
+  // transparent or beyond the edge of the page, in empty boxes that cover everything.
+  const SHOWS = "img, svg, canvas, video, iframe, input, textarea, select, [aria-checked], [aria-pressed], [aria-selected]";
+  const hasText = (el) => [...el.childNodes].some((node) => node.nodeType === Node.TEXT_NODE && node.data.trim());
+  function isSeen(el) {
+    if (!el.matches(SHOWS) && !hasText(el)) return false;
+    if (!el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && r.right + scrollX > 0 && r.bottom + scrollY > 0;
+  }
+
+  // What the page shows. If a list may open, only a new or a gone text counts: the arrow of the list changes
+  // even if the list does not show up, and prices and clocks change all the time.
+  const OPENS_LIST = "[role=combobox], [aria-haspopup], [aria-expanded]";
+  function look(el) {
+    const seen = [...document.querySelectorAll("body *")].filter(isSeen);
+    if (el.closest(OPENS_LIST)) return seen.filter(hasText);
+    const details = ({ value, checked, ariaChecked, ariaPressed, ariaSelected, childNodes }) =>
+      [value, checked, ariaChecked, ariaPressed, ariaSelected, ...[...childNodes].map((node) => node.data)].join("\n");
+    return [...seen, scrollY, fieldOf(document.activeElement || document.body), ...seen.map(details)];
+  }
+
+  // In a background tab some lists do not show up, so background.js asks if the last click has changed anything.
+  let lastClick = null;
+  function clickChangedNothing() {
+    if (!lastClick) return false;
+    const { el, before } = lastClick, now = look(el);
+    lastClick = null;
+    return now.length === before.length && now.every((part, i) => part === before[i]);
+  }
+
+  // A menu that opened under the mouse may cover the element. It closes when the mouse leaves.
+  async function clickPointWithoutMenu(el) {
+    try {
+      return clickPoint(el);
+    } catch (err) {
+      if (!mouseOver) throw err;
+      moveMouse(null, 0, 0);
+      await new Promise((resolve) => setTimeout(resolve, 500)); // menus often wait a little before they close
+      return clickPoint(el);
+    }
+  }
+
+  async function click({ ref, x, y }) {
     if (!ref && (x === undefined || y === undefined)) throw new Error("Give ref or x and y");
     const el = targetOf({ ref, x, y });
     if (el.closest("button, input, select, textarea")?.matches(":disabled")) {
       throw new Error(`Not clicked: ${describe(controlOf(el))} is disabled.`);
     }
     if (isFileField(el)) throw new Error(`Not clicked: ${describe(el)} is a file field. Use upload.`);
+    let target = el;
     if (ref) {
       el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
-      ({ x, y } = clickPoint(el));
+      let top;
+      ({ x, y, top } = await clickPointWithoutMenu(el));
+      // A real mouse hits the innermost element, like the text of a button. But not another button inside it.
+      if (el.contains(top) && controlOf(top) === controlOf(el)) target = top;
     }
-    mouse(el, "pointerdown", x, y);
-    mouse(el, "mousedown", x, y);
-    if (el.focus) el.focus();
-    mouse(el, "pointerup", x, y);
-    mouse(el, "mouseup", x, y);
-    clickNow(el, x, y);
+    // The page may replace an element while it reacts. Then the event goes to what was around it.
+    const path = pathOf(target);
+    const present = () => path.find((part) => part.isConnected) || document.documentElement;
+    const send = async (type) => {
+      const goesOn = mouse(present(), type, x, y);
+      await null; // the promises of the page run after every event
+      return goesOn;
+    };
+    lastClick = document.hidden ? { el, before: look(el) } : null;
+    moveMouse(target, x, y);
+    await letPageReact();
+    await send("pointerdown");
+    // The focus goes to the closest element that takes it, unless the page wants to keep it where it is.
+    // No pause before this: the page may open a list and move the focus there, and it closes without the focus.
+    if (await send("mousedown")) path.find((part) => { part.focus?.({ preventScroll: true }); return part === document.activeElement; });
+    await letPageReact();
+    await send("pointerup");
+    await send("mouseup");
+    clickNow(present(), x, y);
     return "Clicked " + describe(el);
   }
 
@@ -566,19 +674,21 @@ if (!window.__foxBridge) {
 
   const handlers = {
     get_page_text: getPageText, read_page: readPage, find, click, type, press_key: pressKey, scroll, upload,
+    click_changed_nothing: clickChangedNothing,
   };
 
-  browser.runtime.onMessage.addListener((msg) => {
-    if (!msg || !msg.foxBridge) return;
+  async function answer(msg) {
     try {
       // The background script checked this host. The page may have changed since then.
       if (msg.host !== location.host) throw new Error("The page has changed. Try again.");
       newTab = null;
       blockedSites = msg.blockedSites;
-      const result = handlers[msg.method](msg.params || {});
-      return Promise.resolve({ result, newTab });
+      const result = await handlers[msg.method](msg.params || {});
+      return { result, newTab };
     } catch (err) {
-      return Promise.resolve({ error: String(err.message || err) });
+      return { error: String(err.message || err) };
     }
-  });
+  }
+
+  browser.runtime.onMessage.addListener((msg) => (msg?.foxBridge ? answer(msg) : undefined));
 }
