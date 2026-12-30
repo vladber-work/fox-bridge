@@ -25,6 +25,9 @@ const MANAGED_FILE = path.join(
   os.homedir(), "Library", "Application Support", "Mozilla", "ManagedStorage", `${EXTENSION_ID}.json`
 );
 const COMMAND_TIMEOUT_MS = 30000;
+// Only a shell understands "~". Without this the server would make a folder with the name "~".
+const UPLOADS_DIR = (process.env.FOX_BRIDGE_UPLOADS || "~/Fox Bridge Uploads").replace(/^~(?=[/\\]|$)/, () => os.homedir());
+const UPLOAD_LIMIT_MB = 20;
 const HUB_TIMEOUT_MS = 3000; // how long a relay waits for the hub to accept it
 
 // stdout belongs to MCP, so all logs go to stderr.
@@ -303,6 +306,56 @@ function call(method, params = {}) {
 
 start();
 
+// ---------- Files to upload ----------
+// A web page can contain orders for Claude. So this program, and not Claude, decides
+// which files can go to a site: only those that the user has put into one folder.
+
+// Pages often check the type. These are the types that Firefox itself gives to such files.
+const FILE_TYPES = {
+  pdf: "application/pdf", rtf: "text/rtf", txt: "text/plain", md: "text/markdown", csv: "text/csv", json: "application/json",
+  xml: "text/xml", html: "text/html", ics: "text/calendar", epub: "application/epub+zip",
+  doc: "application/msword", xls: "application/vnd.ms-excel", ppt: "application/vnd.ms-powerpoint",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  odt: "application/vnd.oasis.opendocument.text", ods: "application/vnd.oasis.opendocument.spreadsheet",
+  odp: "application/vnd.oasis.opendocument.presentation",
+  pages: "application/x-iwork-pages-sffpages", numbers: "application/x-iwork-numbers-sffnumbers", key: "application/x-iwork-keynote-sffkey",
+  zip: "application/zip", gz: "application/x-gzip", "7z": "application/x-7z-compressed", rar: "application/x-rar",
+  png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", heic: "image/heic", heif: "image/heif",
+  avif: "image/avif", svg: "image/svg+xml", bmp: "image/bmp", tif: "image/tiff", tiff: "image/tiff",
+  mp4: "video/mp4", mov: "video/quicktime", webm: "video/webm", avi: "video/x-msvideo",
+  mp3: "audio/mpeg", m4a: "audio/x-m4a", wav: "audio/x-wav", ogg: "application/ogg", flac: "audio/flac",
+};
+
+// The name is only compared with the names in the folder and never used as a path,
+// so "../secret.txt" matches nothing. isFile() is false for folders and symbolic links.
+function readUpload(name) {
+  if (!path.isAbsolute(UPLOADS_DIR)) throw new Error(`FOX_BRIDGE_UPLOADS must be a full path, not "${UPLOADS_DIR}".`);
+  fs.mkdirSync(UPLOADS_DIR, { recursive: true, mode: 0o700 });
+  const names = fs.readdirSync(UPLOADS_DIR, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && !entry.name.startsWith("."))
+    .map((entry) => entry.name);
+  // The same letter, like é, can be written in two ways. normalize() makes them equal.
+  const found = names.find((n) => n.normalize() === name.normalize());
+  if (!found) {
+    const there = names.length ? `Files there: ${names.slice(0, 30).join(", ")}${names.length > 30 ? ` and ${names.length - 30} more` : ""}.` : "The folder is empty.";
+    throw new Error(`No file "${name}" in ${UPLOADS_DIR}. ${there} Ask the user to put the file there. Do not copy it yourself.`);
+  }
+  const file = path.join(UPLOADS_DIR, found);
+  if (fs.statSync(file).size > UPLOAD_LIMIT_MB * 1024 * 1024) throw new Error(`"${found}" is bigger than ${UPLOAD_LIMIT_MB} MB.`);
+  const bytes = fs.readFileSync(file);
+  // An alias from Finder is a small file that tells where the real one is.
+  if (bytes.toString("latin1", 0, 12) === "book\0\0\0\0mark") {
+    throw new Error(`"${found}" is an alias, not the file itself. Ask the user to put the file there.`);
+  }
+  return {
+    name: found.normalize(),
+    type: FILE_TYPES[path.extname(found).slice(1).toLowerCase()] || "",
+    base64: bytes.toString("base64"),
+  };
+}
+
 // ---------- MCP tools ----------
 // Few tools with short descriptions and short answers, to save Claude's context.
 // The extension commands stay the same; these tools only combine them.
@@ -314,13 +367,13 @@ const INSTRUCTIONS = [
   "Use these tools for any task in Firefox, including tabs the user already has open.",
   "The built-in browser and Claude in Chrome cannot see Firefox tabs, so do not use them instead.",
   "If the tools are deferred, load them with ToolSearch query",
-  '"select:mcp__fox-bridge__status,mcp__fox-bridge__tabs,mcp__fox-bridge__navigate,mcp__fox-bridge__read,mcp__fox-bridge__act,mcp__fox-bridge__screenshot".',
+  '"select:mcp__fox-bridge__status,mcp__fox-bridge__tabs,mcp__fox-bridge__navigate,mcp__fox-bridge__read,mcp__fox-bridge__act,mcp__fox-bridge__upload,mcp__fox-bridge__screenshot".',
   "The user keeps browsing while you work. Unless they ask about the page they have open, open your own tab with tabs new and pass its tabId in every call.",
   "Other tools work in background tabs, so do not activate a tab unless the user asks to see it.",
   "To save context, find a tab with tabs list and a query instead of listing all windows, and read page text in parts.",
 ].join(" ");
 
-const mcp = new McpServer({ name: "fox-bridge", version: "0.6.2" }, { instructions: INSTRUCTIONS });
+const mcp = new McpServer({ name: "fox-bridge", version: "0.7.0" }, { instructions: INSTRUCTIONS });
 
 const text = (value) => ({ content: [{ type: "text", text: String(value) }] });
 const fail = (err) => ({ content: [{ type: "text", text: `Error: ${err.message}` }], isError: true });
@@ -419,6 +472,32 @@ mcp.registerTool("act", {
   if ((p.x === undefined) !== (p.y === undefined)) throw new Error("Give both x and y");
   const method = { click: "click", type: "type", key: "press_key", scroll: "scroll" }[action];
   return text(await call(method, p));
+}));
+
+mcp.registerTool("upload", {
+  description: `Put a file into a file field of a page, without the system file window. Only files that the user has put into ${UPLOADS_DIR}. Many sites send the file at once, so ask the user first, unless they asked for this file on this site.`,
+  inputSchema: {
+    file: z.string().describe('Name in that folder, e.g. "resume.pdf".'),
+    site: z.string().describe('Site of the tab, e.g. "jobs.lever.co". The user sees it when they allow the upload.'),
+    ref: z.string().describe('Ref of the file field from read. Its role is "file". Hidden ones are listed too.'),
+    // Not the active tab by default: the user may switch tabs before they allow the upload.
+    tabId: z.number().int().describe("Tab id."),
+  },
+  // Claude Code asks the user about every call, even if it asks about nothing else.
+  _meta: { "anthropic/requiresUserInteraction": true },
+  // Other programs may look at this hint to decide if they must ask.
+  annotations: { destructiveHint: true },
+}, run(async ({ file, ...p }) => {
+  try {
+    return text(await call("upload", { ...p, ...readUpload(file) }));
+  } catch (err) {
+    // The command was sent, but the answer was lost, for example because the page shows a message window.
+    if (/^(Firefox did not answer|Firefox disconnected|Lost connection)/.test(err.message)) {
+      throw new Error(`${err.message}. The site may already have the file. Look at the page before you try again.`);
+    }
+    if (!err.message.startsWith("Unknown command")) throw err;
+    throw new Error("The Fox Bridge extension is too old to upload files. Install version 0.6.0 or newer in Firefox.");
+  }
 }));
 
 mcp.registerTool("screenshot", {

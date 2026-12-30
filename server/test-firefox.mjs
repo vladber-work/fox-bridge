@@ -5,6 +5,7 @@
 // Run: cd server && npm run test:firefox
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
@@ -18,6 +19,8 @@ const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "fox-bridge-firefox-"));
 // Firefox gives every extension a random address. A fixed one lets the tests open the popup.
 const TEST_ID = "fox-bridge-test@example.com";
 const TEST_UUID = "11111111-2222-4333-8444-555555555555";
+const uploads = path.join(tempDir, "uploads");
+const silent = [];
 let chat, firefox, bidi, site, host, token, port;
 
 // ---------- Test pages ----------
@@ -114,6 +117,59 @@ const PAGES = {
     <div id="banner" hidden style="position: fixed; inset: 0; background: white">Cookies</div>`,
   "/inputs": `<title>Inputs</title><input type="submit" value="Pay"><input type="checkbox" aria-label="Agree"><input type="file" aria-label="Upload">
     <input type="range" aria-label="Volume" max="10"><input type="date" aria-label="Day">`,
+  // Like job sites: the real file fields are hidden, and the page has its own buttons.
+  // The form shows what it got. The last field sends the file at once and becomes empty.
+  "/files": `<title>Files</title><form action="/got-file" method="post" enctype="multipart/form-data">
+      <div>Resume/CV <button type="button" onclick="resume.click()">Attach</button>
+        <label style="position: absolute; width: 1px; height: 1px; overflow: hidden">Attach<input type="file" id="resume" name="resume" accept=".pdf,.txt"></label></div>
+      <button>Send application</button></form>
+    <div>Drop your photo here<div><input type="file" id="photo" style="display: none"></div></div>
+    <input type="file" aria-label="Closed" disabled>
+    <script>photo.onchange = async () => {
+      const file = photo.files[0];
+      photo.value = "";
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      document.title = "Page got " + file.name + " " + file.type + " " + bytes.join();
+    };</script>`,
+  // The same field for two people, like in a web chat.
+  "/chat": `<title>Anna</title><button onclick="history.pushState(null, '', '/chat?boris'); document.title = 'Boris'">Boris</button>
+    <label>Photo<input type="file" hidden></label>`,
+  // An ordinary site with a page for every person.
+  "/person": `<title>Person</title><h1>Person</h1><label>Photo<input type="file"></label>
+    <script>document.title = document.querySelector("h1").textContent = location.search.slice(1);</script>`,
+  // After a reload there is one more field above the first one.
+  "/grows": `<title>Grows</title><script>
+    if (sessionStorage.seen) document.write('<label>Public photo<input type="file"></label>');
+    sessionStorage.seen = "yes";</script><label>Resume<input type="file"></label>`,
+  // The address stays the same, but the field gets another purpose or goes away.
+  "/steps": `<title>Steps</title><div><h2>Resume</h2><input type="file"></div>
+    <button onclick="document.querySelector('h2').textContent = 'Public photo'">Next</button>
+    <button onclick="document.querySelector('div').remove()">Finish</button>`,
+  "/hash": `<title>Hash</title><label>Photo<input type="file"></label><button onclick="location.hash = 'boris'">Boris</button>`,
+  // Forms like the ones that popular libraries make. Something above the field tells what it is for.
+  "/headings": `<title>Headings</title>
+    ${["Resume", "Letter"].map((name) => `<div><h3>${name}</h3><div><input type="file" hidden><p>Drag a file here</p></div></div>`).join("")}
+    ${["Diploma", "Passport"].map((name) => `<fieldset><legend>${name}</legend><label>Choose file<input type="file" hidden></label></fieldset>`).join("")}
+    ${["Photo", "Contract"].map((name, i) => `<div><p>${name}</p><span><button>Upload</button><input type="file" id=":r${i}:" hidden></span><small>Up to 5 MB</small></div>`).join("")}`,
+  // Here only the random ids are different.
+  "/random-ids": `<title>Random ids</title><label>Attach<input type="file" id="html5_1kb1og"></label><label>Attach<input type="file" id="html5_1kb2xw"></label>`,
+  // Opens an empty window and fills it, like many pages do for printing.
+  "/prints": `<title>Prints</title><script>const w = open("about:blank"); w.document.title = "Printout"; w.document.body.textContent = "Money";</script>`,
+  // Like fields of the Dropzone library: nothing tells what they are for. And two with the same name.
+  "/same-files": `<title>Same files</title><div>Resume and photo <input type="file" style="visibility: hidden"><input type="file" style="visibility: hidden"></div>
+    <form action="/sent"><input type="file" name="files[]" id="cv"><input type="file" name="files[]" id="letter"></form>`,
+  // The first two differ only in the text around them. The next two do not differ, like a form that is on the page twice.
+  // Nothing tells what the last one is for.
+  "/twins": `<title>Twins</title><div>Passport <label>Attach<input type="file" name="doc"></label></div>
+    <div>Diploma <label>Attach<input type="file" name="doc"></label></div>
+    <div>Contract <label>Add<input type="file" name="doc" id="same"></label></div>
+    <div>Contract <label>Add<input type="file" name="doc" id="same"></label></div>
+    <label>Photo<input type="file"></label><input type="file">`,
+  "/one-file": `<title>One file</title><main><p>${"Long text. ".repeat(50)}</p><input type="file"></main>`,
+  // Shows a file that the site made itself.
+  "/makes-file": `<title>Makes file</title><script>
+    location.href = URL.createObjectURL(new Blob(["<title>Statement</title>Money"], { type: "text/html" }));</script>`,
+  "/no-files": "<title>No files</title><div role='button'>Drop files here</div>",
   "/blog": `<title>Blog</title><nav>Menu</nav><article>${"Long post. ".repeat(100)}</article>
     <article>Related one</article><article>Related two</article>`,
   "/paid": "<title>Paid</title><h1>Paid</h1>",
@@ -151,14 +207,29 @@ function makePdf() {
   return `${pdf}xref\n0 6\n${table}trailer<</Size 6/Root 1 0 R>>\nstartxref\n${pdf.length}\n%%EOF`;
 }
 
+// The bytes of the only file in a sent form: from the first empty line to the line that ends the part.
+function fileOf(body) {
+  const start = body.indexOf("\r\n\r\n") + 4;
+  const line = body.subarray(0, body.indexOf("\r\n"));
+  return body.subarray(start, body.indexOf(Buffer.concat([Buffer.from("\r\n"), line]), start));
+}
+
 function startSite() {
   site = http.createServer((req, res) => {
     const [name, query] = req.url.split("?");
+    if (name === "/silent") return void silent.push(res); // no answer yet
     if (name === "/hangs") {
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       return res.write(`<!doctype html><title>Hangs</title>${query ? "<script>setTimeout(close, 1500)</script>" : ""}<p>Part`);
     }
     if (name === "/pdf") return res.writeHead(200, { "content-type": "application/pdf" }).end(makePdf());
+    if (name === "/got-file") {
+      const parts = [];
+      return req.on("data", (part) => parts.push(part)).on("end", () => {
+        const hash = crypto.createHash("sha256").update(fileOf(Buffer.concat(parts))).digest("hex");
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(`<!doctype html><title>Got ${hash}</title>`);
+      });
+    }
     if (name === "/redirect") return res.writeHead(302, { location: decodeURIComponent(query) }).end();
     const page = name === "/leads-to" ? `<title>Leads to</title><button onclick="location.href = decodeURIComponent(location.search.slice(1))">Go</button>
       <a id="link" target="_blank">Tab</a><script>link.href = decodeURIComponent(location.search.slice(1))</script>` : PAGES[name];
@@ -188,6 +259,9 @@ function copyExtension(token, port) {
       if (info.status !== "complete" || !tab.url.includes("/sleeps") || slept.has(tab.url)) return;
       slept.add(tab.url);
       setTimeout(() => browser.tabs.discard(id), 300);
+    });
+    browser.tabs.onUpdated.addListener((id, info, tab) => {
+      if (tab.isArticle && tab.url.endsWith("?reader")) browser.tabs.toggleReaderMode(id);
     });`);
   // Acts like a user in the real popup: types the text after # into the list and clicks Save.
   // Without # it does nothing: Save reconnects the extension and would disturb other tests.
@@ -208,9 +282,10 @@ function copyExtension(token, port) {
 async function startFirefox(extensionDir) {
   const profile = path.join(tempDir, "profile");
   fs.mkdirSync(profile);
-  // On popups.localhost the user has allowed popups.
+  // On these sites the user has allowed popups.
   const permissions = path.join(tempDir, "permissions");
-  fs.writeFileSync(permissions, `origin\tpopup\t1\thttp://${host.replace("localhost", "popups.localhost")}\n`);
+  const popups = ["popups", "prints.private"].map((name) => `origin\tpopup\t1\thttp://${name}.${host}\n`);
+  fs.writeFileSync(permissions, popups.join(""));
   const prefs = {
     "dom.allow_scripts_to_close_windows": true, // for the page that closes its own tab
     "dom.disable_open_during_load": true, // block popups like everyday Firefox; remote control turns this off
@@ -256,7 +331,7 @@ async function startFirefox(extensionDir) {
 before(async () => {
   host = await startSite();
   port = await freePort();
-  const env = { FOX_BRIDGE_HOME: path.join(tempDir, "home"), FOX_BRIDGE_PORT: port };
+  const env = { FOX_BRIDGE_HOME: path.join(tempDir, "home"), FOX_BRIDGE_PORT: port, FOX_BRIDGE_UPLOADS: uploads };
   chat = await startChat(env);
   await waitForStatus(chat, /^Waiting/);
   token = fs.readFileSync(path.join(env.FOX_BRIDGE_HOME, "token"), "utf8").trim();
@@ -287,13 +362,14 @@ async function use(name, args) {
 
 const open = (page) => use("navigate", { url: `http://${host}${page}` });
 
-async function refOf(query) {
-  const found = await use("read", { mode: "find", query });
+async function refOf(query, tabId) {
+  const found = await use("read", { mode: "find", query, tabId });
   const ref = found.match(/ref_\d+/)?.[0];
   assert.ok(ref, found);
   return ref;
 }
 
+const activeTab = async () => Number((await use("tabs", { action: "list" })).match(/^(\d+) \*/m)[1]);
 const title = async () => (await use("read", { mode: "text" })).match(/^Page: (.*)/)[1];
 
 // ---------- Tests ----------
@@ -700,6 +776,203 @@ test("types only into inputs that are fields", async () => {
   assert.match(await typeInto("Day", "2027-01-20"), /value="2027-01-20"/);
 });
 
+test("puts a file into a hidden file field, and the site gets the same bytes", async () => {
+  fs.mkdirSync(uploads, { recursive: true });
+  const resume = crypto.randomBytes(3_000_000);
+  fs.writeFileSync(path.join(uploads, "Моё resume.pdf"), resume);
+  fs.writeFileSync(path.join(uploads, "photo.png"), Buffer.from([1, 2, 255]));
+  await open("/");
+  const id = Number((await use("tabs", { action: "new", url: `http://${host}/files` })).match(/^\d+/)[0]);
+  const upload = (file, ref) => use("upload", { file, site: host, ref, tabId: id });
+  const list = await use("read", { mode: "elements", tabId: id });
+  assert.match(list, /ref_\d+ file "Attach" name="resume" id="resume" accept=".pdf,.txt"/);
+  assert.match(list, /ref_\d+ file "" \(no label\) near="Drop your photo here" id="photo"/);
+
+  assert.match(await use("read", { mode: "find", query: "resume", tabId: id }), /file "Attach"/);
+  const answer = await upload("Моё resume.pdf", list.match(/(ref_\d+) file "Attach"/)[1]);
+  assert.match(answer, /^Put "Моё resume.pdf" \(2930 KB\) into ref_\d+ file "Attach" .*chosen=\["Моё resume.pdf"\] on the page "Files"\. Check/);
+  // This page takes the file at once.
+  await upload("photo.png", list.match(/(ref_\d+) file "" \(no label\) near="Drop/)[1]);
+  assert.match(await use("read", { mode: "text", tabId: id }), /^Page: Page got photo.png image\/png 1,2,255\n/);
+
+  await use("act", { action: "click", ref: list.match(/(ref_\d+) button "Send application"/)[1], tabId: id });
+  const hash = crypto.createHash("sha256").update(resume).digest("hex");
+  assert.match(await use("read", { mode: "text", tabId: id }), new RegExp(`^Page: Got ${hash}\n`));
+  await use("tabs", { action: "close", tabId: id });
+});
+
+test("uploads only to the named site and into a file field", async () => {
+  fs.mkdirSync(uploads, { recursive: true });
+  fs.writeFileSync(path.join(uploads, "note.txt"), "x");
+  await open("/files");
+  const tabId = await activeTab();
+  const upload = (ref, site = host) => callText(chat, "upload", { file: "note.txt", site, ref, tabId });
+  const list = await use("read", { mode: "elements" });
+  const [resume, button, closed] = ['file "Attach"', 'button "Attach"', 'file "Closed"'].map((name) => list.match(`(ref_\\d+) ${name}`)[1]);
+  for (const site of ["jobs.example.com", `evil-${host}`, `www.${host}`, host.slice(1), host.slice(0, -1), ""]) {
+    assert.equal(await upload(resume, site), `Error: Not uploaded: the tab is at ${host}, not at ${site}.`);
+  }
+  assert.match(await upload(button), /^Error: Not uploaded: .* is not a file field. File fields of this page:\nPage: Files\nURL: .*\nref_\d+ file "Attach"/);
+  assert.match(await upload(closed), /^Error: Not uploaded: .* is disabled/);
+  assert.match(await callText(chat, "act", { action: "click", ref: resume }), /^Error: Not clicked: .* is a file field. Use upload/);
+  assert.doesNotMatch(await use("read", { mode: "elements" }), /chosen=/);
+
+  await open("/no-files");
+  assert.match(await upload(await refOf("Drop files")), /^Error: Not uploaded: .*no file field on this page. Ask the user/);
+
+  // The tab moves to another person after Claude has read it.
+  await open("/chat");
+  const photo = await refOf("Photo"), boris = await refOf("Boris");
+  await use("act", { action: "click", ref: boris });
+  const changed = /^Error: Not uploaded: the page may have changed since you read it. Now it is "Boris"/;
+  assert.match(await upload(photo), changed);
+  // Answers and errors of act name the field too, but Claude still does not know about the change.
+  for (const args of [{ action: "click" }, { action: "type", text: "x" }, { action: "key", key: "Enter" }, { action: "scroll" }]) {
+    assert.match(await callText(chat, "act", { ...args, ref: photo }), /file|Scrolled/);
+    assert.match(await upload(photo), changed, args.action);
+  }
+  // An old ref of another element does not give a new list of fields either.
+  assert.match(await upload(boris), changed);
+  assert.match(await upload(photo), changed);
+
+  // A list counts: from upload itself, from find and from elements.
+  const fields = await upload(await refOf("Boris"));
+  assert.match(fields, /is not a file field\. File fields of this page:\nPage: Boris\nURL: .*\nref_\d+ file "Photo"/);
+  assert.match(await upload(fields.match(/(ref_\d+) file "Photo"/)[1]), /^Put "note.txt" .* on the page "Boris"/);
+  await open("/chat");
+  assert.match(await upload(await refOf("Photo")), /^Put "note.txt" .* on the page "Anna"/);
+  await open("/chat");
+  assert.match(await upload((await use("read", { mode: "elements" })).match(/(ref_\d+) file/)[1]), /^Put "note.txt"/);
+});
+
+test("a chat does not upload to a page that only another chat has read", async () => {
+  fs.mkdirSync(uploads, { recursive: true });
+  fs.writeFileSync(path.join(uploads, "note.txt"), "x");
+  const other = await startChat({ FOX_BRIDGE_HOME: path.join(tempDir, "home"), FOX_BRIDGE_PORT: port, FOX_BRIDGE_UPLOADS: uploads });
+  await waitForStatus(other, /^Connected/);
+  await open("/chat");
+  const tabId = await activeTab();
+  const upload = (who, ref) => callText(who, "upload", { file: "note.txt", site: host, ref, tabId });
+  const photo = await refOf("Photo"), boris = await refOf("Boris");
+
+  // The other chat goes to another person in the same tab and reads the page.
+  await callText(other, "act", { action: "click", ref: boris, tabId });
+  const list = await callText(other, "read", { mode: "elements", tabId });
+  const changed = /^Error: Not uploaded: the page may have changed since you read it. Now it is "Boris"/;
+  assert.match(await upload(chat, photo), changed);
+  // Answers of act must not give away the new ref.
+  for (const args of [{ action: "click" }, { action: "type", text: "x" }, { action: "key", key: "Enter" }]) {
+    const answer = await callText(chat, "act", { ...args, ref: photo });
+    assert.match(answer, /file "Photo"/);
+    assert.doesNotMatch(answer, /ref_/);
+  }
+  assert.match(await callText(chat, "act", { action: "key", key: "Tab", ref: boris }), /focus moved to/);
+  assert.match(await upload(chat, photo), changed);
+  // Reading something else on the new page does not make the old ref work.
+  await use("read", { mode: "find", query: "Boris" });
+  assert.match(await upload(chat, photo), changed);
+
+  assert.match(await upload(other, list.match(/(ref_\d+) file "Photo"/)[1]), /^Put "note.txt" .* on the page "Boris"/);
+  await other.close(); // else it would take over the port when the last test stops the server
+});
+
+test("a ref of a file field does not work on another page", async () => {
+  fs.mkdirSync(uploads, { recursive: true });
+  fs.writeFileSync(path.join(uploads, "note.txt"), "x");
+  const tabId = Number.parseInt(await use("tabs", { action: "new", url: `http://${host}/person?Anna` }));
+  const fieldOf = async (name, tab = tabId) => (await use("read", { mode: "elements", tabId: tab })).match(new RegExp(`(ref_\\d+) file "${name}"`))[1];
+  const upload = (ref, tab = tabId) => callText(chat, "upload", { file: "note.txt", site: host, ref, tabId: tab });
+  const go = (page) => use("navigate", { url: `http://${host}${page}`, tabId });
+  const gone = /^Error: Element ref_\d+ is gone/;
+
+  // Another tab of the same site, and another page in the same tab. Both have been read, maybe by another chat.
+  const anna = await fieldOf("Photo");
+  const other = Number.parseInt(await use("tabs", { action: "new", url: `http://${host}/person?Boris` }));
+  const boris = await fieldOf("Photo", other);
+  assert.match(await upload(anna, other), gone);
+  assert.match(await upload(boris, other), /^Put .* on the page "Boris"/);
+  await use("tabs", { action: "close", tabId: other });
+  await go("/person?Boris");
+  await fieldOf("Photo");
+  assert.match(await upload(anna), gone);
+
+  // The same address after a reload.
+  await go("/grows");
+  const resume = await fieldOf("Resume");
+  await go("/grows");
+  await fieldOf("Public photo");
+  assert.match(await upload(resume), gone);
+
+  // Without a new page: only the part after #, another purpose of the field, and a removed field.
+  const changed = /^Error: Not uploaded: the page may have changed/;
+  await go("/hash");
+  const photo = await fieldOf("Photo");
+  await use("act", { action: "click", ref: await refOf("Boris", tabId), tabId });
+  assert.match(await upload(photo), changed);
+  await go("/steps");
+  const first = await fieldOf("");
+  await use("act", { action: "click", ref: await refOf("Next", tabId), tabId });
+  assert.match(await upload(first), changed);
+  const second = await fieldOf("");
+  assert.match(await upload(first), changed);
+  await use("act", { action: "click", ref: await refOf("Finish", tabId), tabId });
+  assert.match(await upload(second), gone);
+  await use("tabs", { action: "close", tabId });
+});
+
+test("a heading tells file fields apart, and a random id does not", async () => {
+  fs.mkdirSync(uploads, { recursive: true });
+  fs.writeFileSync(path.join(uploads, "note.txt"), "x");
+  await open("/headings");
+  const tabId = await activeTab();
+  const upload = (ref) => callText(chat, "upload", { file: "note.txt", site: host, ref, tabId });
+  const list = await use("read", { mode: "elements" });
+  for (const name of ["Resume", "Letter", "Diploma", "Passport", "Photo", "Contract"]) {
+    const ref = list.match(new RegExp(`(ref_\\d+) file .*near="${name} `))?.[1];
+    assert.ok(ref, list);
+    assert.match(await upload(ref), new RegExp(`^Put "note.txt" .* near="${name} `));
+  }
+  await open("/random-ids");
+  for (const [ref] of (await use("read", { mode: "elements" })).matchAll(/ref_\d+(?= file)/g)) {
+    assert.match(await upload(ref), /nothing tells which one this is/);
+  }
+});
+
+test("does not choose between file fields that look the same", async () => {
+  fs.mkdirSync(uploads, { recursive: true });
+  fs.writeFileSync(path.join(uploads, "note.txt"), "x");
+  await open("/twins");
+  const list = await use("read", { mode: "elements" });
+  const upload = async (ref) => callText(chat, "upload", { file: "note.txt", site: host, ref, tabId: await activeTab() });
+  const [passport, diploma, contract, copy, photo, unknown] = list.match(/ref_\d+(?= file )/g);
+  assert.match(list, /file "Attach" near="Passport Attach" name="doc"\n.* file "Attach" near="Diploma Attach" name="doc"/);
+  for (const ref of [contract, copy, unknown]) assert.match(await upload(ref), /^Error: Not uploaded: .*nothing tells which one this is/);
+  assert.doesNotMatch(await use("read", { mode: "elements" }), /chosen=/);
+  for (const ref of [passport, diploma, photo]) assert.match(await upload(ref), new RegExp(`^Put "note.txt" .* into ${ref} file`));
+});
+
+test("tells similar file fields apart, or does not guess", async () => {
+  fs.mkdirSync(uploads, { recursive: true });
+  fs.writeFileSync(path.join(uploads, "note.txt"), "x");
+  const tabId = Number.parseInt(await use("tabs", { action: "new", url: `http://${host}/same-files` }));
+  const upload = (ref) => callText(chat, "upload", { file: "note.txt", site: host, ref, tabId });
+  const list = await use("read", { mode: "elements", tabId });
+  const [first, second, cv, letter] = list.match(/ref_\d+(?= file "" \(no label\))/g);
+  assert.match(list, /name="files\[\]" id="cv"\n.* name="files\[\]" id="letter"/);
+  for (const ref of [first, second]) assert.match(await upload(ref), /^Error: Not uploaded: .*nothing tells which one this is/);
+  assert.match(await upload(letter), /^Put .* id="letter" chosen=\["note.txt"\]/);
+  // Words that Fox Bridge adds itself are not a part of the page.
+  assert.match(await use("read", { mode: "find", query: "near", tabId }), /Nothing matches/);
+  // Enter in a file field does not send the form.
+  assert.match(await use("act", { action: "key", key: "Enter", ref: cv, tabId }), /does nothing in a file field/);
+  assert.match(await use("read", { mode: "text", tabId }), /^Page: Same files/);
+
+  await use("navigate", { url: `http://${host}/one-file`, tabId });
+  const only = (await use("read", { mode: "find", query: "file", tabId })).match(/(ref_\d+) file "" \(no label\)$/m)[1];
+  assert.match(await upload(only), /^Put "note.txt"/);
+  await use("tabs", { action: "close", tabId });
+});
+
 test("does not change locked fields or act on a frame by its ref", async () => {
   await open("/locked");
   for (const name of ["Amount", "Contract"]) {
@@ -798,24 +1071,64 @@ async function saveBlockedSites(lines) {
   return shown;
 }
 
+async function waitForTab(pattern) {
+  let list;
+  for (let i = 0; i < 50; i++) {
+    list = await use("tabs", { action: "list" });
+    if (pattern.test(list)) return;
+    await sleep(100);
+  }
+  assert.match(list, pattern);
+}
+
 test("blocks the sites from the popup, with their subdomains", async () => {
   const sitePort = host.split(":")[1];
   const secret = (name) => `http://${name}:${sitePort}/second`;
   // The user already has a private page open.
   const privateTab = Number.parseInt(await use("tabs", { action: "new", url: secret("my.private.localhost") }));
+  const fileField = await use("tabs", { action: "new", url: secret("private.localhost").replace("/second", "/files") });
+  const field = (await use("read", { mode: "elements", tabId: Number.parseInt(fileField) })).match(/(ref_\d+) file/)[1];
+  // Other addresses of the same site: a file that it made, and a page in reader mode.
+  const madeFile = Number.parseInt(await use("tabs", { action: "new", url: secret("private.localhost").replace("/second", "/makes-file") }));
+  await waitForTab(/Statement \| blob:/);
+  const reader = Number.parseInt(await use("tabs", { action: "new", url: secret("private.localhost").replace("/second", "/blog?reader") }));
+  const source = Number.parseInt(await use("tabs", { action: "new", url: `view-source:${secret("private.localhost")}` }));
+  const readerSource = `view-source:about:reader?url=${encodeURIComponent(secret("private.localhost"))}`;
+  // An empty window that the site filled, and a tab that still waits for the site.
+  const active = await activeTab();
+  await use("tabs", { action: "new", url: secret("prints.private.localhost").replace("/second", "/prints") });
+  await waitForTab(/Printout \| about:blank/);
+  const printout = Number((await use("tabs", { action: "list" })).match(/^(\d+).* \| Printout/m)[1]);
+  const waits = callText(chat, "tabs", { action: "new", url: secret("private.localhost").replace("/second", "/silent?token=1") });
+  await waitForTab(/token=1 \| about:blank/);
+  await use("tabs", { action: "activate", tabId: reader }); // Firefox looks for an article only in the active tab
+  await waitForTab(/ \| about:reader/);
+  await use("tabs", { action: "activate", tabId: active });
   await open("/");
   assert.match(await saveBlockedSites("https://www.Private.localhost/login\n\n"), / \/ private\.localhost \|/);
 
   // The list of tabs shows that the tab exists, but not what is in it.
   const list = await use("tabs", { action: "list" });
   assert.match(list, new RegExp(`^${privateTab} \\| \\(blocked site\\) \\| $`, "m"));
-  assert.equal(await use("tabs", { action: "list", query: "Second" }), "No tabs match.");
+  for (const query of ["Second", "Statement", "Blog", "private", "Printout", "token"]) {
+    assert.equal(await use("tabs", { action: "list", query }), "No tabs match.");
+  }
+  fs.mkdirSync(uploads, { recursive: true });
+  fs.writeFileSync(path.join(uploads, "note.txt"), "x");
 
   const attempts = [
     ["read", { mode: "text", tabId: privateTab }],
     ["read", { mode: "elements", tabId: privateTab }],
     ["act", { action: "click", x: 5, y: 5, tabId: privateTab }],
     ["screenshot", { tabId: privateTab }],
+    ["screenshot", { tabId: madeFile }],
+    ["screenshot", { tabId: reader }],
+    ["screenshot", { tabId: source }],
+    ["screenshot", { tabId: printout }],
+    ["navigate", { url: readerSource }],
+    ["navigate", { url: `view-source:blob:${secret("private.localhost")}` }],
+    ["navigate", { url: `view-source:${secret("private.localhost")}` }],
+    ["upload", { file: "note.txt", site: `private.localhost:${sitePort}`, ref: field, tabId: Number.parseInt(fileField) }],
     ["navigate", { url: "back", tabId: privateTab }],
     ["tabs", { action: "activate", tabId: privateTab }],
     ["tabs", { action: "close", tabId: privateTab }],
@@ -827,6 +1140,9 @@ test("blocks the sites from the popup, with their subdomains", async () => {
     const result = await callTool(chat, name, args);
     assert.match(String(result.content[0].text), /user blocked this site/, `${name} ${JSON.stringify(args)}`);
   }
+
+  for (const res of silent) res.end();
+  await waits;
 
   // A page on another site that leads to the blocked site.
   await open(`/redirect?${encodeURIComponent(secret("private.localhost"))}`);

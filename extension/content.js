@@ -10,10 +10,12 @@ if (!window.__foxBridge) {
   const elToRef = new WeakMap();
   let nextRef = 1;
 
+  // Every page starts to count from 1, so ref_3 exists on many pages. A file field gets a random number.
+  // Otherwise an old ref could put a file into a field of another page.
   function refFor(el) {
     let ref = elToRef.get(el);
     if (!ref) {
-      ref = "ref_" + nextRef++;
+      ref = "ref_" + (isFileField(el) ? crypto.getRandomValues(new Uint32Array(1))[0] : nextRef++);
       elToRef.set(el, ref);
       refToEl.set(ref, el);
     }
@@ -42,7 +44,11 @@ if (!window.__foxBridge) {
     return style.visibility !== "hidden" && style.display !== "none" && style.opacity !== "0";
   }
 
+  // Pages usually hide the real file field and show their own button, so look for hidden ones too.
+  const isFileField = (el) => el.tagName === "INPUT" && el.type === "file";
+
   function roleOf(el) {
+    if (isFileField(el)) return "file";
     const explicit = el.getAttribute("role");
     if (explicit) return explicit;
     const tag = el.tagName.toLowerCase();
@@ -76,17 +82,63 @@ if (!window.__foxBridge) {
     }
     const direct = el.getAttribute("aria-label") || el.getAttribute("alt") || el.getAttribute("title");
     if (clean(direct)) return clean(direct);
-    if (el.labels && el.labels[0]) return clean(el.labels[0].innerText);
+    if (clean(el.labels?.[0]?.innerText)) return clean(el.labels[0].innerText);
     if (el.tagName === "INPUT" && ["button", "submit", "reset"].includes(el.type)) return clean(el.value);
     if (clean(el.innerText)) return clean(el.innerText);
-    return clean(el.getAttribute("placeholder") || el.getAttribute("name"));
+    return clean(el.getAttribute("placeholder") || (isFileField(el) ? "" : el.getAttribute("name")));
   }
 
-  function describe(el) {
-    const parts = [refFor(el), roleOf(el), JSON.stringify(nameOf(el))];
+  const allFileFields = () => [...document.querySelectorAll("input[type=file]")];
+
+  // The text around a file field, like "Resume. Drop your file here", except its own label. Takes the biggest
+  // block, because the heading is often far from the field. But a long text, or one around several file fields,
+  // does not tell what this field is for.
+  function textAround(field) {
+    let best = "";
+    for (let part = field.parentElement; part && part !== document.body; part = part.parentElement) {
+      if (part.querySelectorAll("input[type=file]").length > 1) break;
+      const around = clean(part.innerText, 300);
+      if (around.length >= 300) break;
+      if (around && clean(around) !== nameOf(field)) best = clean(around);
+    }
+    return best;
+  }
+
+  // Two fields can both be called "Attach". Then the text around, the name and the id, like "cover_letter", tell more.
+  function fileClues(el) {
+    const label = nameOf(el);
+    const needsMore = !label || allFileFields().some((other) => other !== el && nameOf(other) === label);
+    return Object.entries({ near: needsMore ? textAround(el) : "", name: clean(el.name, 60), id: clean(el.id, 60) }).filter(([, value]) => value);
+  }
+
+  // Is there another file field that Claude cannot tell from this one? Then it must not guess.
+  // Libraries make ids like ":r1:" or "html5_1kb1og". So words with digits in a name or an id do not count.
+  const meaning = (id) => id.split(/[^\p{L}\d]+/u).filter((word) => word && !/\d/.test(word)).join(" ");
+  function isUnclear(field) {
+    const others = allFileFields().filter((other) => other !== field);
+    const words = (el) => {
+      const { near = "", name = "", id = "" } = Object.fromEntries(fileClues(el));
+      return [nameOf(el), near, meaning(name), meaning(id)].join("\n").trim();
+    };
+    return others.some((other) => words(other) === words(field)) || (others.length > 0 && !words(field));
+  }
+
+  function fileDetails(el) {
+    const details = fileClues(el).map(([clue, value]) => `${clue}=${JSON.stringify(value)}`);
+    if (!nameOf(el)) details.unshift("(no label)");
+    if (el.accept) details.push(`accept=${JSON.stringify(clean(el.accept))}`);
+    if (el.files.length) details.push(`chosen=${JSON.stringify([...el.files].map((f) => clean(f.name)))}`);
+    return details;
+  }
+
+  // Only a list gives the ref of a file field (see listItem), so without a list there is none here.
+  function describe(el, ref = isFileField(el) ? null : refFor(el)) {
+    const parts = [roleOf(el), JSON.stringify(nameOf(el))];
+    if (ref) parts.unshift(ref);
     if (el.tagName === "INPUT" || el.tagName === "TEXTAREA") {
       const toggle = el.type === "checkbox" || el.type === "radio";
       if (el.type === "password") parts.push("[password]");
+      else if (isFileField(el)) parts.push(...fileDetails(el));
       else if (el.value && !toggle) parts.push(`value=${JSON.stringify(clean(el.value, 60))}`);
       if (el.placeholder) parts.push(`placeholder=${JSON.stringify(clean(el.placeholder, 40))}`);
       if (toggle) parts.push(el.checked ? "checked" : "unchecked");
@@ -102,6 +154,18 @@ if (!window.__foxBridge) {
     const r = el.getBoundingClientRect();
     if (r.bottom < 0 || r.top > innerHeight) parts.push("(offscreen)");
     return parts.join(" ");
+  }
+
+  // Claude may upload only with a ref from a list that it got at the present address of the page,
+  // and only while the field looks the same as in that list. Otherwise the file field gets a new ref
+  // in the next list. So the old one does not work, even if another Claude chat has read the page again.
+  const listed = new Map(); // ref -> address of the page and what was in the list
+  const lookOf = (el) => JSON.stringify([location.href, isFileField(el) && [nameOf(el), fileClues(el)]]);
+  function listItem(el) {
+    if (isFileField(el) && listed.get(elToRef.get(el)) !== lookOf(el)) elToRef.delete(el);
+    const ref = refFor(el);
+    listed.set(ref, lookOf(el));
+    return describe(el, ref);
   }
 
   // ---------- Frames ----------
@@ -126,7 +190,7 @@ if (!window.__foxBridge) {
     return r.width >= 100 && r.height >= 50 && isVisible(frame);
   }
 
-  const isListed = (el) => (el.tagName === "IFRAME" ? isBigFrame(el) : isVisible(el));
+  const isListed = (el) => (el.tagName === "IFRAME" ? isBigFrame(el) : isFileField(el) || isVisible(el));
 
   function framesNote() {
     const frames = [...document.querySelectorAll("iframe")].filter((el) => isBigFrame(el) && frameAddress(el)).slice(0, 5);
@@ -167,7 +231,7 @@ if (!window.__foxBridge) {
     const els = [...document.querySelectorAll(INTERACTIVE + ",h1,h2,h3,iframe")].filter(isListed);
     const lines = [
       ...(offset ? [] : scrollAreas()).map((el) => `${refFor(el)} scroll area ${JSON.stringify(nameOf(el))}`),
-      ...els.slice(offset, offset + max_items).map(describe),
+      ...els.slice(offset, offset + max_items).map(listItem),
     ];
     const next = offset + max_items;
     const more = els.length > next ? `\n[more: offset=${next} of ${els.length}]` : "";
@@ -176,7 +240,7 @@ if (!window.__foxBridge) {
 
   function find({ query, wait }) {
     const q = query.toLowerCase();
-    const matches = (el) => `${roleOf(el)} ${nameOf(el)} ${el.getAttribute("placeholder") || ""}`.toLowerCase().includes(q);
+    const matches = (el) => `${roleOf(el)} ${nameOf(el)} ${el.getAttribute("placeholder") || ""} ${isFileField(el) ? fileClues(el).map(([, value]) => value).join(" ") : ""}`.toLowerCase().includes(q);
     let found = [...document.querySelectorAll(INTERACTIVE + ",iframe")].filter((el) => isListed(el) && matches(el));
     if (found.length === 0) {
       // Fall back to any small element with matching text.
@@ -184,7 +248,7 @@ if (!window.__foxBridge) {
         (el) => el.children.length === 0 && isVisible(el) && clean(el.innerText, 500).toLowerCase().includes(q)
       );
     }
-    const text = found.slice(0, 20).map(describe).join("\n") || `Nothing matches "${query}"${wait ? ` after ${wait} s` : ""}.`;
+    const text = found.slice(0, 20).map(listItem).join("\n") || `Nothing matches "${query}"${wait ? ` after ${wait} s` : ""}.`;
     return { found: found.length > 0, text: header() + (found.length ? "" : framesNote()) + text };
   }
 
@@ -279,6 +343,7 @@ if (!window.__foxBridge) {
     if (el.closest("button, input, select, textarea")?.matches(":disabled")) {
       throw new Error(`Not clicked: ${describe(controlOf(el))} is disabled.`);
     }
+    if (isFileField(el)) throw new Error(`Not clicked: ${describe(el)} is a file field. Use upload.`);
     if (ref) {
       el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
       ({ x, y } = clickPoint(el));
@@ -339,6 +404,35 @@ if (!window.__foxBridge) {
     return "Typed into " + describe(el);
   }
 
+  // The server has checked that the user allows this file. Here it goes into the field,
+  // as if the user chose it in the file window.
+  function upload({ ref, site, name, type, base64 }) {
+    // The user may have allowed the upload because of this name, so it must be true.
+    if (site.toLowerCase() !== location.host) throw new Error(`Not uploaded: the tab is at ${location.host}, not at ${site}.`);
+    const el = byRef(ref);
+    // In a chat, the same field may now belong to a talk with another person.
+    if (listed.get(ref) !== lookOf(el)) throw new Error(`Not uploaded: the page may have changed since you read it. Now it is ${JSON.stringify(clean(document.title))}. Read it again.`);
+    if (!isFileField(el)) {
+      const fields = allFileFields().slice(0, 10).map(listItem);
+      throw new Error(`Not uploaded: ${describe(el)} is not a file field. ` + (fields.length
+        ? `File fields of this page:\n${header()}${fields.join("\n")}`
+        : "Fox Bridge sees no file field on this page. Ask the user to attach the file."));
+    }
+    if (el.matches(":disabled")) throw new Error(`Not uploaded: ${describe(el, ref)} is disabled.`);
+    if (isUnclear(el)) {
+      throw new Error("Not uploaded: the page has several file fields, and nothing tells which one this is. Ask the user to attach the file.");
+    }
+    const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+    const data = new DataTransfer();
+    data.items.add(new File([bytes], name, { type }));
+    el.files = data.files;
+    // The page may change when it takes the file.
+    const field = describe(el, ref), page = JSON.stringify(clean(document.title));
+    el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+    return `Put ${JSON.stringify(name)} (${Math.ceil(bytes.length / 1024)} KB) into ${field} on the page ${page}. Check on the page that the site accepted it.`;
+  }
+
   function focusNext(from, backwards) {
     const all = [...document.querySelectorAll(INTERACTIVE)].filter((el) => isVisible(el) && !el.disabled);
     const i = all.indexOf(from);
@@ -388,6 +482,8 @@ if (!window.__foxBridge) {
     let action = "";
     if (!notCancelled) {
       action = " (the page handled it)";
+    } else if (key === "Enter" && isFileField(el)) {
+      action = " (this does nothing in a file field, use upload)";
     } else if (key === "Enter" && el.tagName === "INPUT" && el.form) {
       // Like a real Enter: click the form's submit button, or submit the form.
       let sent = false;
@@ -469,7 +565,7 @@ if (!window.__foxBridge) {
   }
 
   const handlers = {
-    get_page_text: getPageText, read_page: readPage, find, click, type, press_key: pressKey, scroll,
+    get_page_text: getPageText, read_page: readPage, find, click, type, press_key: pressKey, scroll, upload,
   };
 
   browser.runtime.onMessage.addListener((msg) => {
