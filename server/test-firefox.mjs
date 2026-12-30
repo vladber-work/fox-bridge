@@ -46,6 +46,80 @@ const PAGES = {
   "/svg-link": `<title>Svg link</title><style>body { margin: 0 }</style>
     <a href="/second"><svg width="100" height="100"><rect width="100" height="100"/></svg></a>`,
   "/sleeps": "<title>Sleeps</title><h1>Awake again</h1>",
+  // Lists that open in different ways. The last ones check what only a real mouse used to send,
+  // or need a moment between two events, like pages made with React.
+  "/lists": `<title>Lists</title><style>div { width: 200px }</style><h1>Lists</h1><script>
+    // React draws the page in a task like this, a moment after the event.
+    function later(action) {
+      const { port1, port2 } = new MessageChannel();
+      port1.onmessage = action;
+      port2.postMessage(null);
+    }
+    const lists = {
+      mouseenter: [["mouseenter"]], mouseover: [["mouseover"]], pointerenter: [["pointerenter"]], pointermove: [["pointermove"]],
+      pointerdown: [["pointerdown", (e) => e.pointerType === "mouse" && e.isPrimary]], mousedown: [["mousedown", (e) => e.buttons === 1]],
+      click: [["click", (e) => e.detail === 1 && document.elementFromPoint(e.clientX, e.clientY).closest("div") === e.currentTarget]],
+      "hover, then press": [["mouseenter"], ["mousedown"]], "press, then click": [["mousedown"], ["click"]],
+    };
+    for (const [name, steps] of Object.entries(lists)) {
+      const field = document.body.appendChild(document.createElement("div"));
+      field.innerHTML = "<span>" + name + "</span>";
+      field.setAttribute("role", "combobox");
+      let done = 0;
+      steps.forEach(([type, check = () => true], i) => field.addEventListener(type, (e) => {
+        if (done !== i || !check(e)) return;
+        later(() => { if (++done === steps.length) document.title = "Open: " + name; });
+      }));
+    }
+    // Like Base UI: the mouse opens the list in the next frame, a screen reader opens it at once, and a click
+    // after that does nothing. Firefox gives a background tab almost no frames. Here it gets none.
+    const framed = document.body.appendChild(document.createElement("button"));
+    framed.textContent = "in a frame";
+    let atOnce;
+    const show = () => { document.title = "Open: in a frame"; };
+    framed.addEventListener("pointerdown", (e) => { atOnce = e.width === 0 && e.height === 0; });
+    framed.addEventListener("mousedown", () => (atOnce ? show() : requestAnimationFrame(() => document.hidden || show())));
+    // These lists take the focus when they open.
+    for (const type of ["pointerdown", "mousedown"]) {
+      const button = document.body.appendChild(document.createElement("button")), list = document.body.appendChild(document.createElement("p"));
+      button.textContent = "focus after " + type;
+      list.tabIndex = -1;
+      button.addEventListener(type, () => later(() => list.focus()));
+      button.addEventListener("click", () => { document.title = document.activeElement === list ? "Open: " + button.textContent : "Closed"; });
+    }
+    const inner = document.body.appendChild(document.createElement("div"));
+    inner.innerHTML = "<p>inside</p>";
+    inner.setAttribute("role", "combobox");
+    inner.firstChild.addEventListener("mouseenter", () => { document.title = "Open: inside"; });</script>`,
+  // Writes down the events of the mouse, except the ones on the way to the first button.
+  // The first list is ready, but nobody sees it until the tab is open. The price changes all the time.
+  "/unseen": `<title>Unseen</title><div role="combobox" aria-label="Coin" tabindex="0" onclick="coins.hidden = false; this.lastChild.replaceWith(new Image(9, 9))">Choose<img width="9" height="9"></div>
+    <div id="coins" hidden style="position: fixed; inset: 0; pointer-events: none"><ul style="opacity: 0"><li>Bitcoin</li></ul>
+      <ul style="position: absolute; left: -1000vw; top: -1000vh"><li>Ether</li></ul></div><p id="price"></p><script>setInterval(() => { price.textContent = Math.random(); }, 20);</script>
+    <div role="combobox" aria-label="Account" onclick="accounts.hidden = false">Choose</div><ul id="accounts" hidden><li>Spot</li></ul>`,
+  "/changes": `<title>Changes</title><button>Dead</button><button onclick="this.textContent = 'Sent'">Send</button><input aria-label="City">
+    <label><input type="checkbox">Agree</label><button aria-pressed="false" onclick="this.ariaPressed = 'true'">Like</button>`,
+  "/mouse": `<title>Mouse</title><style>body { margin: 0 } button { display: block; width: 100px; height: 50px }</style>
+    <button id="one">One</button><p id="around" style="margin: 0"><button id="two"><b id="text">Two</b></button></p><script>
+    const events = [], name = (el) => el && (el.id || el.nodeName);
+    for (const kind of ["pointer", "mouse"]) for (const what of ["over", "enter", "move", "down", "up", "out", "leave"]) addEventListener(kind + what, note, true);
+    addEventListener("click", note, true);
+    function note(e) {
+      const { type, bubbles, cancelable, composed, button, buttons, pointerType, isPrimary, pressure, width, height, clientX, clientY } = e;
+      const detail = type === "mousemove" ? "" : e.detail; // Firefox counts old clicks here
+      events.push([type, name(e.target), name(e.relatedTarget), bubbles, cancelable, composed, button, buttons, detail, pointerType, isPrimary, pressure, width, height, clientX, clientY].join(" "));
+      if (type === "click" && e.target.id === "one") events.length = 0;
+    }</script>`,
+  // A menu over the page that is open only while the mouse is there.
+  "/hover-menu": `<title>Hover menu</title><style>body { margin: 0 } #menu { position: fixed; inset: 40px 0 0; background: white }</style>
+    <div id="nav" style="width: 200px"><button>Products</button><div id="menu" hidden><a href="#phones">Phones</a></div></div>
+    <button style="margin-top: 100px" onclick="document.title = 'bought'">Buy</button><script>
+    let timer;
+    nav.onmouseenter = () => { clearTimeout(timer); menu.hidden = false; };
+    nav.onmouseleave = () => { timer = setTimeout(() => { menu.hidden = true; }, 200); };</script>`,
+  "/pressed": `<title>Pressed</title><input aria-label="Letter"><button onmousedown="event.preventDefault()" onclick="document.title = 'Focus: ' + document.activeElement.ariaLabel">Bold</button>
+    <button onmousedown="this.innerHTML = '<i>Opened</i>'" onclick="document.title = 'Icon changed'"><i>Closed</i></button>
+    <button onmousedown="location.href = '/second'">Leave</button>`,
   "/closes": "<title>Closes</title><button onclick='window.close()'>Close me</button>",
   // A long page with a box that scrolls on its own.
   "/box": `<title>Box</title><style>body { margin: 0; height: 5000px; scroll-behavior: smooth }</style>
@@ -487,6 +561,78 @@ test("clicks an SVG image by coordinates", async () => {
   await open("/svg-link");
   await use("act", { action: "click", x: 50, y: 50 });
   assert.equal(await title(), "Second");
+});
+
+const LISTS = ["mouseenter", "mouseover", "pointerenter", "pointermove", "pointerdown", "mousedown", "click", "hover, then press", "press, then click",
+  "focus after pointerdown", "focus after mousedown", "in a frame", "inside"];
+
+test("opens lists that react to different events of the mouse", async () => {
+  for (const name of LISTS) {
+    await open("/lists");
+    await use("act", { action: "click", ref: await refOf(name) });
+    assert.equal(await title(), `Open: ${name}`);
+  }
+});
+
+test("opens the same lists in a background tab", async () => {
+  const tabId = Number.parseInt(await use("tabs", { action: "new", url: `http://${host}/lists` }));
+  for (const name of LISTS) {
+    await use("navigate", { tabId, url: `http://${host}/lists?${encodeURIComponent(name)}` });
+    await use("act", { action: "click", tabId, ref: await refOf(name, tabId) });
+    assert.match(await use("read", { mode: "text", tabId }), new RegExp(`^Page: Open: ${name}\n`));
+  }
+  assert.notEqual(await activeTab(), tabId);
+  await use("tabs", { action: "close", tabId });
+});
+
+test("says when a click in a background tab has changed nothing", async () => {
+  const tabId = Number.parseInt(await use("tabs", { action: "new", url: `http://${host}/unseen` }));
+  const click = async (name) => use("act", { action: "click", tabId, ref: await refOf(name, tabId) });
+  assert.match(await click("Coin"), /\nNothing changed on the page\. The tab is in the background/);
+  assert.doesNotMatch(await click("Account"), /Nothing changed/);
+  await use("navigate", { tabId, url: `http://${host}/changes` });
+  assert.match(await click("Dead"), /\nNothing changed/);
+  for (const name of ["Send", "City", "Agree", "Like"]) assert.doesNotMatch(await click(name), /Nothing changed/, name);
+  await use("tabs", { action: "close", tabId });
+  await open("/changes");
+  assert.doesNotMatch(await use("act", { action: "click", ref: await refOf("Dead") }), /Nothing changed/); // Claude sees an open tab as it is
+});
+
+test("a click sends the same events as a real mouse", async () => {
+  await open("/mouse");
+  const { contexts } = await bidi("browsingContext.getTree", {});
+  const { context } = contexts.find(({ url }) => url.endsWith("/mouse"));
+  const events = async () => {
+    const { result } = await bidi("script.evaluate", { expression: "events.join('\\n')", target: { context }, awaitPromise: false });
+    return result.value.split("\n");
+  };
+  const press = [{ type: "pointerDown", button: 0 }, { type: "pointerUp", button: 0 }];
+  const actions = [{ type: "pointerMove", x: 50, y: 25 }, ...press, { type: "pointerMove", x: 50, y: 75 }, ...press];
+  await bidi("input.performActions", { context, actions: [{ type: "pointer", id: "mouse", parameters: { pointerType: "mouse" }, actions }] });
+  const real = await events();
+  assert.ok(real.length > 10, real.join("\n"));
+  await open("/mouse?again");
+  await use("act", { action: "click", ref: await refOf("One") });
+  await use("act", { action: "click", ref: await refOf("Two") });
+  assert.deepEqual(await events(), real);
+});
+
+test("a menu that opened under the mouse closes before a click on what it covers", async () => {
+  await open("/hover-menu");
+  await use("act", { action: "click", ref: await refOf("Products") });
+  await use("act", { action: "click", ref: await refOf("Phones") });
+  await use("act", { action: "click", ref: await refOf("Buy") });
+  assert.equal(await title(), "bought");
+});
+
+test("a page can keep the focus, change the button or leave when the mouse goes down", async () => {
+  await open("/pressed");
+  await use("act", { action: "click", ref: await refOf("Letter") });
+  await use("act", { action: "click", ref: await refOf("Bold") });
+  assert.equal(await title(), "Focus: Letter");
+  await use("act", { action: "click", ref: await refOf("Closed") });
+  assert.equal(await title(), "Icon changed");
+  assert.match(await use("act", { action: "click", ref: await refOf("Leave") }), /^Clicked .*\nThe tab is now at: Second/);
 });
 
 test("a click that closes its own tab is not an error", async () => {

@@ -193,13 +193,13 @@ Page text, tab titles, URLs and screenshots that Claude asks for are sent to Cla
 
 ## Limits and known issues
 
-* Clicks and key presses are synthetic. Some sites, especially ones with bot protection, may ignore them.
+* Clicks and key presses are synthetic. A click first moves the mouse to the element and then sends the same events as a real one, so menus that open under the mouse work too. But a page can check that an event does not come from a person (`isTrusted`), and an extension cannot change that. Some sites, especially ones with bot protection, ignore such clicks. Click there yourself.
 * Firefox blocks windows that a page opens with a script after such a click, like many "Sign in with" windows, and Claude does not notice it. Click there yourself, or allow popups for the site. Links to a new tab work: the extension opens them in the background.
 * Extensions cannot run on Firefox's own pages (`about:...`) or on addons.mozilla.org.
 * Text in a PDF is not read, and Claude cannot scroll it. Claude can open a page of the PDF by its number and take a screenshot. A PDF from your disk (`file://`) cannot be opened this way, so attach it to the chat.
 * Claude attaches one file at a time, and a new file replaces the one in the field. Some pages create the file field only while the file window opens, or accept only files that you drop on them. Attach the file yourself there, and also when a page has several file fields and Fox Bridge cannot tell them apart. This happens, for example, when the headings and the fields are all in one block.
 * A screenshot shows only the visible part of a page.
-* Firefox slows down some work in background tabs, so a few sites may load or animate slowly there.
+* Firefox slows down some work in background tabs, so a few sites may load or animate slowly there. Drop-down lists made with some popular libraries, for example MUI, Ant Design and react-select, show up only when the tab is visible. If a click in a background tab has changed nothing, Claude is told about this. Let it activate the tab then.
 * Content inside iframes and Shadow DOM (used by some web components) is not read, and Claude cannot click or type there. Claude sees the address of an iframe and can open it in its own tab. This works for many embedded forms, but some, like payment fields, work only inside their page.
 * Some sites replace a field when it gets focus (Wikipedia search, for example). Find the element again after the first click.
 * The server must run on the same computer as Firefox. Claude on the web cannot use it.
