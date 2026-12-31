@@ -20,7 +20,7 @@ jobs:
         include:
           - { os: ubuntu-latest, node: 22 } # oldest supported version
           - { os: ubuntu-latest, node: 26 }
-          - { os: macos-latest, node: 26 } # also tests the automatic key setup
+          - { os: macos-26-intel, node: 26 } # also tests the automatic key setup
     defaults:
       run:
         working-directory: server
